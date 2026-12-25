@@ -256,7 +256,7 @@ void InvariantAuditor::audit_session(const AuditSubject& subject, const Compiler
                                                  "fenced phase carries a commit identity"});
     }
     if (phase->state == PhaseState::retired && phase->mandatory &&
-        !session.has_committed(phase->id)) {
+        session.state != SessionState::retired) {
       report.violations.push_back(AuditViolation{ViolationCode::retired_phase_executable, name,
                                                  "mandatory phase was retired without committing"});
     }
@@ -287,7 +287,8 @@ void InvariantAuditor::audit_session(const AuditSubject& subject, const Compiler
     }
 
     for (const Ref<IntermediateArtifactId>& input : phase->inputs) {
-      if (subject.artifacts == nullptr) break;
+      // Retiring a session withdraws the authority of all its phases together.
+      if (subject.artifacts == nullptr || session.state == SessionState::retired) break;
       const IntermediateArtifact* artifact = subject.artifacts->find(input.id);
       if (artifact == nullptr) {
         report.violations.push_back(AuditViolation{ViolationCode::phase_consumes_uncommitted_input,
@@ -381,11 +382,22 @@ void InvariantAuditor::audit_session(const AuditSubject& subject, const Compiler
       }
     }
   }
-  if (subject.processes != nullptr && subject.processes->live_count() > 0 &&
-      session.state == SessionState::retired) {
-    report.violations.push_back(AuditViolation{ViolationCode::live_process_for_retired_phase,
-                                               session_name,
-                                               "retired session still has live compiler processes"});
+  if (subject.processes != nullptr && session.state == SessionState::retired) {
+    // Only a process of this session counts: other sessions compile meanwhile.
+    const std::vector<Ref<InvocationId>> live = subject.processes->live_invocations();
+    const bool owns_live_process = std::any_of(
+        session.phases.begin(), session.phases.end(), [&live](const auto& entry) {
+          return std::any_of(entry.second.attempts.begin(), entry.second.attempts.end(),
+                             [&live](const PhaseAttempt& attempt) {
+                               return std::find(live.begin(), live.end(), attempt.invocation) !=
+                                      live.end();
+                             });
+        });
+    if (owns_live_process) {
+      report.violations.push_back(AuditViolation{ViolationCode::live_process_for_retired_phase,
+                                                 session_name,
+                                                 "retired session still has live compiler processes"});
+    }
   }
 }
 

@@ -231,7 +231,6 @@ const EnvironmentVariable* ComponentIdentity::requirement(std::string_view varia
 
 ComponentRevalidation revalidate_component(const ComponentIdentity& recorded, bool hash_content) {
   ComponentRevalidation result;
-  Digest probe_digest;
   std::error_code ec;
   if (!std::filesystem::exists(recorded.file.canonical_path, ec) || ec) {
     result.current = false;

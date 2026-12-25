@@ -58,6 +58,8 @@ class CRF_API EvidenceLog {
   EvidenceRecord& record_ref(EvidenceClass evidence_class, std::string kind, std::string detail,
                              Digest payload = {});
   void observe(const EvidenceRecord& record);
+  /// Keep an identity that durable state cites from being assigned again.
+  void observe_id(EvidenceId id) noexcept { allocator_.observe(id); }
 
   CRF_NODISCARD const std::vector<EvidenceRecord>& records() const noexcept { return records_; }
   CRF_NODISCARD std::size_t size() const noexcept { return records_.size(); }

@@ -51,6 +51,8 @@ class CRF_API ProvenanceLog {
   /// Restore a record with the identity it was persisted under, so a reloaded
   /// runtime can still resolve the provenance an artifact cites.
   CRF_NODISCARD ProvenanceRecord& append_as(ProvenanceRecord record);
+  /// Remove the record of a decision that did not take effect.
+  void withdraw(ProvenanceId id);
   CRF_NODISCARD const ProvenanceRecord* find(ProvenanceId id) const noexcept;
   CRF_NODISCARD const std::vector<ProvenanceRecord>& records() const noexcept { return records_; }
   CRF_NODISCARD std::size_t size() const noexcept { return records_.size(); }

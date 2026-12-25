@@ -122,6 +122,8 @@ class CRF_API LeaseTable {
   CRF_NODISCARD Result<Ref<LeaseId>> grant(Ref<CompilerSessionId> session, Ref<CompilerPhaseId> phase,
                                            std::uint64_t ttl_nanos, std::string reason);
   CRF_NODISCARD VoidResult revoke(LeaseId id, std::string reason);
+  /// Keep an identity that durable state cites from being granted again.
+  void observe(LeaseId id) noexcept { allocator_.observe(id); }
   CRF_NODISCARD std::size_t revoke_phase(CompilerPhaseId phase, std::string reason);
   CRF_NODISCARD const Lease* find(LeaseId id) const noexcept;
   CRF_NODISCARD bool is_held(Ref<LeaseId> reference) const noexcept;

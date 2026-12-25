@@ -166,8 +166,13 @@ ToolchainMutation diff_toolchains(const ToolchainIdentity& previous,
                                 previous.standard_library_identity != observed.standard_library_identity ||
                                 canonical_path_key(previous.toolkit_root) !=
                                     canonical_path_key(observed.toolkit_root) ||
+                                canonical_path_key(previous.sdk_root) !=
+                                    canonical_path_key(observed.sdk_root) ||
                                 previous.evidence_digest != observed.evidence_digest ||
-                                previous.environment_contract.size() != observed.environment_contract.size();
+                                !std::equal(previous.environment_contract.begin(),
+                                            previous.environment_contract.end(),
+                                            observed.environment_contract.begin(),
+                                            observed.environment_contract.end());
   mutation.mutated = !mutation.changed_components.empty() || !mutation.removed_components.empty() ||
                      !mutation.added_components.empty() || metadata_changed;
   if (!mutation.mutated) {
@@ -206,6 +211,11 @@ Result<Ref<ToolchainId>> ToolchainRegistry::register_toolchain_as(ToolchainId id
   allocator_.observe(id);
   identity.id = id;
   if (!identity.generation.present()) identity.generation = ToolchainGeneration::initial();
+  // A generation never moves backwards: the newest one that was observed stays.
+  if (const auto known = entries_.find(id.value());
+      known != entries_.end() && known->second.identity.generation > identity.generation) {
+    return Ref<ToolchainId>{id, known->second.identity.generation};
+  }
   Entry entry;
   entry.identity = std::move(identity);
   entries_[id.value()] = std::move(entry);

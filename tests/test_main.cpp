@@ -6,15 +6,6 @@
 #include <vector>
 
 namespace crftest {
-namespace {
-
-std::vector<std::string>& filters() {
-  static std::vector<std::string> value;
-  return value;
-}
-
-}  // namespace
-
 std::vector<Case>& registry() {
   static std::vector<Case> cases;
   return cases;

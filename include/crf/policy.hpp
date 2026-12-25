@@ -85,7 +85,9 @@ struct CRF_API PolicyIdentity {
 class CRF_API PolicyRegistry {
  public:
   CRF_NODISCARD Result<Ref<PolicyId>> intern(const PolicySpec& spec);
-  CRF_NODISCARD Result<Ref<PolicyId>> intern_as(PolicyId id, const PolicySpec& spec);
+  CRF_NODISCARD Result<Ref<PolicyId>> intern_as(
+      PolicyId id, const PolicySpec& spec,
+      PolicyGeneration generation = PolicyGeneration::initial());
   CRF_NODISCARD Result<Ref<PolicyId>> revise(PolicyId id, const PolicySpec& spec);
   CRF_NODISCARD const PolicyIdentity* find(PolicyId id) const noexcept;
   CRF_NODISCARD std::vector<PolicyIdentity> list() const;

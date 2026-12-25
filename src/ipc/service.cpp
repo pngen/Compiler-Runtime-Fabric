@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <exception>
+#include <optional>
 #include <vector>
 
 namespace crf {
@@ -60,6 +62,9 @@ void PeerChannel::pump() {
   for (;;) {
     Result<Message> inbound = connection_->receive();
     if (!inbound) {
+      // Silence is not the end of the connection: a worker compiles without a
+      // word, and an operator thinks.
+      if (inbound.code() == StatusCode::not_found && connection_->open()) continue;
       break;
     }
     received_.fetch_add(1);
@@ -89,7 +94,14 @@ void PeerChannel::pump() {
       continue;
     }
     if (handler_ == nullptr) continue;
-    Result<Message> reply = handler_(message);
+    // A request that makes the handler throw (an unrepresentable path, a failed
+    // allocation) is refused. Leaving the thread it would end the service.
+    Result<Message> reply = Status(StatusCode::internal_error, "the request was not served");
+    try {
+      reply = handler_(message);
+    } catch (const std::exception& error) {
+      reply = Status(StatusCode::internal_error, error.what());
+    }
     if (reply) {
       Message response = reply.value();
       response.request_id = message.request_id;
@@ -121,6 +133,11 @@ void PeerChannel::pump() {
     } catch (...) {
     }
   }
+  finished_.store(true);
+}
+
+void PeerChannel::disconnect() {
+  if (connection_) connection_->close();
 }
 
 void PeerChannel::close() {
@@ -215,6 +232,12 @@ Result<ExecutionReport> RemotePhaseExecutor::execute(const InvocationSpec& invoc
     return report;
   }
   ExecutionReport remote = decoded.value();
+  if (remote.executed &&
+      !(remote.process.invocation == Ref<InvocationId>{invocation.id, invocation.generation})) {
+    report.status = StatusCode::unknown_outcome;
+    report.detail = "the worker reported the outcome of another invocation";
+    return report;
+  }
   remote.workspace_root = workspace.root;
   remote.workspace_marker = workspace.marker_digest;
   return remote;
@@ -263,6 +286,20 @@ struct CoordinatorService::Impl {
       message.type = MessageType::error;
       message.request_id = request.request_id;
       message.payload = encode_error(status.code(), status.message());
+      return message;
+    };
+    // One field carries a whole object, and a field has a ceiling. An answer that
+    // does not fit is refused instead of being sent without its contents.
+    const auto object_reply = [&failure](MessageType type, const std::string& object) {
+      if (object.size() > kMaxFieldBytes) {
+        return failure(Status(StatusCode::protocol_frame_too_large,
+                              "the answer exceeds the protocol field ceiling"));
+      }
+      FieldWriter writer;
+      writer.blob(1, object);
+      Message message;
+      message.type = type;
+      message.payload = writer.take();
       return message;
     };
     switch (request.type) {
@@ -339,20 +376,20 @@ struct CoordinatorService::Impl {
         if (!decoded) return failure(decoded.status());
         // The control plane discovers the toolchain on demand so that a caller
         // never has to know whether the coordinator has probed yet.
-        if (runtime->toolchains().find_latest(decoded.value().toolchain_family) == nullptr) {
+        // Session creation is separate from session execution so that a caller
+        // can drive phases one at a time and observe each boundary.
+        Result<Ref<CompilerSessionId>> created = runtime->create_session(decoded.value());
+        if (!created && created.code() == StatusCode::toolchain_not_found &&
+            !decoded.value().toolchain.present()) {
           const Result<Ref<ToolchainId>> discovered =
               runtime->discover_toolchain(decoded.value().toolchain_family);
           if (!discovered) return failure(discovered.status());
+          created = runtime->create_session(decoded.value());
         }
-        // Session creation is separate from session execution so that a caller
-        // can drive phases one at a time and observe each boundary.
-        const Result<Ref<CompilerSessionId>> created = runtime->create_session(decoded.value());
         if (!created) return failure(created.status());
         const Result<CompilerSession> session = runtime->require_session(created.value().id);
         if (!session) return failure(session.status());
-        reply.type = MessageType::session_created;
-        reply.payload = encode_session_summary(session.value());
-        return reply;
+        return object_reply(MessageType::session_created, encode_session(session.value()));
       }
       case MessageType::run_session: {
         FieldReader reader(request.payload);
@@ -366,9 +403,7 @@ struct CoordinatorService::Impl {
         const Result<CompilerSession> session =
             runtime->require_session(CompilerSessionId::from_value(id.value()));
         if (!session) return failure(session.status());
-        reply.type = MessageType::session_ran;
-        reply.payload = encode_session_summary(session.value());
-        return reply;
+        return object_reply(MessageType::session_ran, encode_session(session.value()));
       }
       case MessageType::query_session: {
         FieldReader reader(request.payload);
@@ -379,21 +414,15 @@ struct CoordinatorService::Impl {
         const Result<CompilerSession> session =
             runtime->require_session(CompilerSessionId::from_value(id.value()));
         if (!session) return failure(session.status());
-        reply.type = MessageType::session_report;
-        reply.payload = encode_session_summary(session.value());
-        return reply;
+        return object_reply(MessageType::session_report, encode_session(session.value()));
       }
+      case MessageType::list_sessions:
       case MessageType::session_list: {
-        FieldWriter writer;
-        std::string blob;
         CanonicalWriter canonical;
         const std::vector<CompilerSession> sessions = runtime->list_sessions();
         canonical.u64(sessions.size());
         for (const CompilerSession& session : sessions) canonical.text(encode_session(session));
-        writer.blob(1, canonical.bytes());
-        reply.type = MessageType::session_list;
-        reply.payload = writer.take();
-        return reply;
+        return object_reply(MessageType::session_list, canonical.bytes());
       }
       case MessageType::start_phase: {
         FieldReader reader(request.payload);
@@ -509,15 +538,12 @@ struct CoordinatorService::Impl {
         if (!next) return failure(next.status());
         const Result<std::uint64_t> id = reader.as_u64();
         if (!id) return failure(id.status());
-        const DiagnosticSet* set = runtime->diagnostics().find(DiagnosticSetId::from_value(id.value()));
-        if (set == nullptr) {
+        const std::optional<DiagnosticSet> set =
+            runtime->find_diagnostics(DiagnosticSetId::from_value(id.value()));
+        if (!set.has_value()) {
           return failure(Status(StatusCode::not_found, "diagnostic set is not registered"));
         }
-        FieldWriter writer;
-        writer.blob(1, encode_diagnostic_set(*set));
-        reply.type = MessageType::diagnostics_report;
-        reply.payload = writer.take();
-        return reply;
+        return object_reply(MessageType::diagnostics_report, encode_diagnostic_set(*set));
       }
       case MessageType::snapshot: {
         const VoidResult written = runtime->snapshot();
@@ -549,15 +575,34 @@ struct CoordinatorService::Impl {
 };
 
 CoordinatorService::CoordinatorService() : impl_(std::make_unique<Impl>()) {}
-CoordinatorService::~CoordinatorService() { request_shutdown(); }
+CoordinatorService::~CoordinatorService() {
+  request_shutdown();
+  // The reader threads use the runtime. Its shutdown ends what they are waiting
+  // for; then every connection is ended before the first thread is joined,
+  // because a client's thread may be waiting for the worker's.
+  if (impl_->runtime != nullptr) {
+    const VoidResult stopped = impl_->runtime->shutdown();
+    (void)stopped;
+  }
+  std::vector<std::shared_ptr<PeerChannel>> channels;
+  {
+    const std::lock_guard<std::mutex> guard(impl_->mutex);
+    channels.swap(impl_->connections);
+    impl_->worker.reset();
+  }
+  for (const std::shared_ptr<PeerChannel>& channel : channels) channel->disconnect();
+  for (const std::shared_ptr<PeerChannel>& channel : channels) channel->close();
+}
 
 VoidResult CoordinatorService::start(CoordinatorOptions options) {
   impl_->options = std::move(options);
+  // The port comes first: a coordinator that cannot have it must not have
+  // advanced the epoch and fenced the durable sessions already.
+  Result<std::unique_ptr<ControlServer>> server = ControlServer::listen(impl_->options.server);
+  if (!server) return server.status();
   Result<std::unique_ptr<Runtime>> runtime = Runtime::create(impl_->options.runtime);
   if (!runtime) return runtime.status();
   impl_->runtime = std::move(runtime.value());
-  Result<std::unique_ptr<ControlServer>> server = ControlServer::listen(impl_->options.server);
-  if (!server) return server.status();
   impl_->server = std::move(server.value());
   // The coordinator dispatches to a worker when one is connected and executes
   // locally otherwise; both paths use the same governed pipeline.
@@ -585,11 +630,14 @@ VoidResult CoordinatorService::start(CoordinatorOptions options) {
       return local_executor->execute(invocation, process, workspace, label);
     }
     VoidResult cancel(Ref<InvocationId> invocation, std::string reason) override {
+      // The invocation may have been started here before the worker connected.
+      const VoidResult local = local_executor->cancel(invocation, reason);
+      if (local || local.code() != StatusCode::not_found) return local;
       if (worker_executor != nullptr) {
         std::shared_ptr<PeerChannel> channel = worker_executor->channel();
         if (channel != nullptr && channel->open()) return worker_executor->cancel(invocation, reason);
       }
-      return local_executor->cancel(invocation, reason);
+      return local;
     }
     std::string describe() const override {
       const std::shared_ptr<PeerChannel> channel =
@@ -601,7 +649,7 @@ VoidResult CoordinatorService::start(CoordinatorOptions options) {
     bool remote() const noexcept override { return false; }
   };
   auto adaptive = std::make_shared<AdaptiveExecutor>();
-  adaptive->worker_executor = impl_->remote;
+  if (impl_->options.prefer_worker) adaptive->worker_executor = impl_->remote;
   adaptive->local_executor = local;
   impl_->runtime->set_executor(adaptive);
   return VoidResult{};
@@ -624,6 +672,19 @@ std::size_t CoordinatorService::connection_count() const {
 }
 
 VoidResult CoordinatorService::serve_once(std::uint32_t accept_timeout_millis) {
+  // Connections that ended give back their thread and their socket.
+  std::vector<std::shared_ptr<PeerChannel>> ended;
+  {
+    const std::lock_guard<std::mutex> guard(impl_->mutex);
+    const auto first = std::stable_partition(
+        impl_->connections.begin(), impl_->connections.end(),
+        [](const std::shared_ptr<PeerChannel>& channel) { return !channel->finished(); });
+    ended.assign(std::make_move_iterator(first), std::make_move_iterator(impl_->connections.end()));
+    impl_->connections.erase(first, impl_->connections.end());
+    if (impl_->worker != nullptr && impl_->worker->finished()) impl_->worker.reset();
+  }
+  ended.clear();
+
   Result<std::unique_ptr<FramedConnection>> accepted = impl_->server->accept(accept_timeout_millis);
   if (!accepted) return accepted.status();
   auto channel = std::make_shared<PeerChannel>(std::move(accepted.value()));
@@ -631,7 +692,11 @@ VoidResult CoordinatorService::serve_once(std::uint32_t accept_timeout_millis) {
     const std::lock_guard<std::mutex> guard(impl_->mutex);
     impl_->connections.push_back(channel);
   }
-  channel->start([this, channel](const Message& message) { return impl_->handle(message, channel); });
+  // The channel owns the handler, so the handler must not own the channel.
+  const std::weak_ptr<PeerChannel> origin = channel;
+  channel->start([this, origin](const Message& message) {
+    return impl_->handle(message, origin.lock());
+  });
   return VoidResult{};
 }
 
@@ -657,7 +722,84 @@ struct WorkerService::Impl {
   std::atomic<std::uint64_t> executed{0};
   std::atomic<bool> shutdown_requested{false};
   std::mutex mutex;
-  std::unordered_map<std::uint64_t, Result<ExecutionReport>> results;
+  /// Cancellation flag of every order that is known, by invocation.
+  std::unordered_map<std::uint64_t, std::shared_ptr<std::atomic<bool>>> cancellations;
+
+  /// One order in execution. It has a thread of its own, so that a cancellation
+  /// or a ping is served while the compiler runs.
+  struct Order {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::vector<Order> orders;
+
+  CRF_NODISCARD std::shared_ptr<std::atomic<bool>> cancellation(InvocationId invocation) {
+    const std::lock_guard<std::mutex> guard(mutex);
+    std::shared_ptr<std::atomic<bool>>& flag = cancellations[invocation.value()];
+    if (flag == nullptr) flag = std::make_shared<std::atomic<bool>>(false);
+    return flag;
+  }
+
+  void forget_cancellation(InvocationId invocation) {
+    const std::lock_guard<std::mutex> guard(mutex);
+    cancellations.erase(invocation.value());
+  }
+
+  void collect_orders(bool all) {
+    for (auto entry = orders.begin(); entry != orders.end();) {
+      if (!all && !entry->done->load()) {
+        ++entry;
+        continue;
+      }
+      if (entry->thread.joinable()) entry->thread.join();
+      entry = orders.erase(entry);
+    }
+  }
+
+  void cancel_orders() {
+    const std::lock_guard<std::mutex> guard(mutex);
+    for (auto& [key, flag] : cancellations) {
+      (void)key;
+      flag->store(true);
+    }
+  }
+
+  /// Serve one request and send its answer.
+  CRF_NODISCARD VoidResult answer(const Message& request) {
+    Result<Message> reply = Status(StatusCode::internal_error, "the request was not served");
+    try {
+      reply = handle(request);
+    } catch (const std::exception& error) {
+      reply = Status(StatusCode::internal_error, error.what());
+    }
+    Message response;
+    if (reply) {
+      response = reply.value();
+    } else {
+      response.type = MessageType::error;
+      response.payload = encode_error(reply.code(), reply.status().message());
+    }
+    response.request_id = request.request_id;
+    return connection->send(response);
+  }
+
+  /// Open the ordered workspace and prove its marker, inside the configured root.
+  CRF_NODISCARD Result<Workspace> open_ordered_workspace(
+      const std::string& root, CompilerSessionId session,
+      CompilerSessionGeneration session_generation, CompilerPhaseId phase,
+      CompilerPhaseGeneration phase_generation) const {
+    if (root.empty()) {
+      return Status(StatusCode::invalid_argument, "workspace root was not supplied");
+    }
+    const std::filesystem::path workspace_root = normalize_path(std::filesystem::path(root));
+    // The worker refuses to execute anywhere outside its configured root.
+    if (path_has_traversal(workspace_root) ||
+        !path_is_within(workspace_root, options.workspace_root)) {
+      return Status(StatusCode::workspace_escape,
+                    "ordered workspace is outside the worker's permitted root");
+    }
+    return workspaces->open(workspace_root, session, session_generation, phase, phase_generation);
+  }
 
   CRF_NODISCARD Result<Message> handle(const Message& request) {
     Message reply;
@@ -694,19 +836,8 @@ struct WorkerService::Impl {
           if (!value) return failure(value.status());
           root = value.value();
         }
-        if (root.empty()) {
-          return failure(Status(StatusCode::invalid_argument, "workspace root was not supplied"));
-        }
-        const std::filesystem::path workspace_root = normalize_path(std::filesystem::path(root));
-        // The worker refuses to execute anywhere outside its configured root.
-        if (!options.workspace_root.empty() &&
-            !path_is_within(workspace_root, options.workspace_root)) {
-          return failure(Status(StatusCode::workspace_escape,
-                                "ordered workspace is outside the worker's permitted root"));
-        }
-        const Result<Workspace> workspace = workspaces->open(workspace_root, session,
-                                                             session_generation, phase,
-                                                             phase_generation);
+        const Result<Workspace> workspace =
+            open_ordered_workspace(root, session, session_generation, phase, phase_generation);
         if (!workspace) return failure(workspace.status());
         FieldWriter writer;
         writer.boolean(1, true);
@@ -730,10 +861,26 @@ struct WorkerService::Impl {
         context.family = ToolchainFamily::unknown;
         context.target_architecture = Architecture::x64;
         context.require_component_identity = false;
+        // The order itself is what runs, so the order itself is checked: that a
+        // workspace was prepared before says nothing about this one.
+        const Result<Workspace> workspace =
+            open_ordered_workspace(workspace_root, spec.session.id, spec.session.generation,
+                                   spec.phase.id, spec.phase.generation);
+        if (!workspace) return failure(workspace.status());
+        context.workspace = &workspace.value();
+        if (!process.working_directory.empty() &&
+            !workspace.value().contains(process.working_directory)) {
+          return failure(Status(StatusCode::workspace_escape,
+                                "the ordered working directory is outside the workspace"));
+        }
         const Result<InvocationSpec> validated = validate_invocation(std::move(spec), context);
         if (!validated) return failure(validated.status());
         const InvocationSpec& checked = validated.value();
-        if (!checked.executable_identity.content.zero()) {
+        if (checked.executable_identity.content.zero()) {
+          return failure(Status(StatusCode::integrity_unproven,
+                                "the order carries no digest for its executable"));
+        }
+        {
           const Result<FileIdentity> observed = probe_file_identity(checked.executable, true);
           if (!observed) return failure(observed.status());
           if (observed.value().content != checked.executable_identity.content) {
@@ -748,11 +895,14 @@ struct WorkerService::Impl {
         effective.value().timeout_millis = process.timeout_millis;
         effective.value().max_capture_bytes =
             process.max_capture_bytes == 0 ? kDefaultCaptureBytes : process.max_capture_bytes;
-        effective.value().working_directory = process.working_directory;
-
+        if (!process.working_directory.empty()) {
+          effective.value().working_directory = process.working_directory;
+        }
         ExecutionReport report;
-        const Result<ProcessOutcome> outcome = processes.run(
-            effective.value(), Ref<InvocationId>{checked.id, checked.generation});
+        const std::shared_ptr<std::atomic<bool>> cancelled = cancellation(checked.id);
+        const Result<ProcessOutcome> outcome =
+            processes.run(effective.value(), Ref<InvocationId>{checked.id, checked.generation},
+                          cancelled.get());
         if (!outcome) return failure(outcome.status());
         report.executed = true;
         report.process = outcome.value();
@@ -800,6 +950,9 @@ struct WorkerService::Impl {
         invocation.id = InvocationId::from_value(values[0]);
         invocation.generation = InvocationGeneration::from_value(values[1]);
         (void)reason;
+        // Known or not: an order that arrives after its cancellation is stopped
+        // as well.
+        cancellation(invocation.id)->store(true);
         reply.type = MessageType::phase_cancelled;
         return reply;
       }
@@ -821,6 +974,9 @@ WorkerService::~WorkerService() { impl_->processes.close(); }
 
 VoidResult WorkerService::connect(WorkerOptions options) {
   impl_->options = std::move(options);
+  if (impl_->options.workspace_root.empty()) {
+    return Status(StatusCode::invalid_argument, "the worker needs a workspace root");
+  }
   impl_->options.workspace_root = normalize_path(impl_->options.workspace_root);
   std::error_code ec;
   std::filesystem::create_directories(impl_->options.workspace_root, ec);
@@ -855,44 +1011,68 @@ VoidResult WorkerService::connect(WorkerOptions options) {
 
 VoidResult WorkerService::serve() {
   std::size_t served = 0;
+  VoidResult outcome;
+  bool finish_orders = false;
   while (!impl_->shutdown_requested.load()) {
+    impl_->collect_orders(false);
     Result<Message> inbound = impl_->connection->receive();
     if (!inbound) {
-      if (inbound.code() == StatusCode::protocol_peer_closed ||
-          inbound.code() == StatusCode::protocol_frame_truncated) {
-        return VoidResult{};
+      // A coordinator without work is silent. That is no reason to leave.
+      if (inbound.code() == StatusCode::not_found && impl_->connection->open()) continue;
+      if (inbound.code() != StatusCode::protocol_peer_closed &&
+          inbound.code() != StatusCode::protocol_frame_truncated) {
+        outcome = inbound.status();
       }
-      return inbound.status();
+      break;
     }
-    if (!impl_->connection->note_request(inbound.value().request_id)) {
+    const Message request = inbound.value();
+    if (!impl_->connection->note_request(request.request_id)) {
       Message failure;
       failure.type = MessageType::error;
-      failure.request_id = inbound.value().request_id;
+      failure.request_id = request.request_id;
       failure.payload = encode_error(StatusCode::protocol_duplicate_request,
                                      "this request id was already served on this connection");
       const VoidResult sent = impl_->connection->send(failure);
       (void)sent;
       continue;
     }
-    Result<Message> reply = impl_->handle(inbound.value());
-    if (reply) {
-      Message response = reply.value();
-      response.request_id = inbound.value().request_id;
-      const VoidResult sent = impl_->connection->send(response);
-      if (!sent) return sent.status();
+    if (request.type == MessageType::start_phase) {
+      ProcessSpec process;
+      std::string workspace_root;
+      std::string phase_label;
+      const Result<InvocationSpec> order =
+          decode_invocation_order(request.payload, process, workspace_root, phase_label);
+      const InvocationId invocation = order ? order.value().id : InvocationId{};
+      // Known before the next message is read, so a cancellation finds it.
+      if (invocation.present()) (void)impl_->cancellation(invocation);
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      Impl* impl = impl_.get();
+      impl_->orders.push_back(Impl::Order{
+          std::thread([impl, request, invocation, done]() {
+            const VoidResult sent = impl->answer(request);
+            (void)sent;   // a broken connection ends the loop that reads it
+            if (invocation.present()) impl->forget_cancellation(invocation);
+            done->store(true);
+          }),
+          done});
     } else {
-      Message failure;
-      failure.type = MessageType::error;
-      failure.request_id = inbound.value().request_id;
-      failure.payload = encode_error(reply.code(), reply.status().message());
-      const VoidResult sent = impl_->connection->send(failure);
-      if (!sent) return sent.status();
+      const VoidResult sent = impl_->answer(request);
+      if (!sent) {
+        outcome = sent.status();
+        break;
+      }
     }
-    if (impl_->shutdown_requested.load()) return VoidResult{};
     ++served;
-    if (impl_->options.max_requests != 0 && served >= impl_->options.max_requests) return VoidResult{};
+    if (impl_->options.max_requests != 0 && served >= impl_->options.max_requests) {
+      finish_orders = true;
+      break;
+    }
   }
-  return VoidResult{};
+  // Nobody is left to receive the result of an order, unless the worker itself
+  // decided to stop taking new ones.
+  if (!finish_orders) impl_->cancel_orders();
+  impl_->collect_orders(true);
+  return outcome;
 }
 
 std::uint64_t WorkerService::executed_phases() const noexcept { return impl_->executed.load(); }

@@ -17,7 +17,6 @@ using adapters::MsvcToolset;
 using adapters::PeImageInfo;
 
 constexpr const char* kAdapterName = "nvcc";
-constexpr const char* kDeviceArchOption = "cuda.device_arch";
 constexpr const char* kExpectedStdoutOption = "cuda.expected_stdout";
 
 struct CudaInstallation {
@@ -174,22 +173,34 @@ class CudaAdapter final : public CompilerAdapter {
     if (pinned.explicit_root.empty() && !previous.toolkit_root.empty()) {
       pinned.explicit_root = previous.toolkit_root;
     }
-    // A re-probe must repeat the same probe inputs. When the caller does not
-    // restate the device architecture, the one recorded on the previous
-    // identity is reused; otherwise a re-probe would silently change the
+    // A re-probe must repeat the same probe inputs. The device architecture
+    // recorded on the previous identity is reused, whatever architecture the
+    // caller compiles for; otherwise a re-probe would silently change the
     // identity it is supposed to be verifying.
-    if (pinned.target.device_arch.empty()) {
-      for (const EnvironmentVariable& attribute : previous.attributes) {
-        if (equals_ascii_ci(attribute.name, "cuda.detected_device_arch") &&
-            attribute.value != "sm_unknown") {
-          pinned.target.device_arch = attribute.value;
-          break;
-        }
+    std::string recorded_arch;
+    for (const EnvironmentVariable& attribute : previous.attributes) {
+      if (equals_ascii_ci(attribute.name, "cuda.detected_device_arch") &&
+          attribute.value != "sm_unknown") {
+        recorded_arch = attribute.value;
       }
     }
+    if (!previous.attributes.empty()) pinned.target.device_arch = recorded_arch;
     Result<ToolchainIdentity> observed = probe_toolchain(pinned);
     if (!observed) return observed.status();
     ToolchainIdentity identity = observed.value();
+    if (!recorded_arch.empty()) {
+      // Where the architecture came from is a fact of the first probe. Restating
+      // it is not a change of the toolchain.
+      for (EnvironmentVariable& attribute : identity.attributes) {
+        if (!equals_ascii_ci(attribute.name, "cuda.device-arch-source") &&
+            !equals_ascii_ci(attribute.name, "cuda.device-arch-probe")) {
+          continue;
+        }
+        for (const EnvironmentVariable& known : previous.attributes) {
+          if (equals_ascii_ci(known.name, attribute.name)) attribute.value = known.value;
+        }
+      }
+    }
     identity.id = previous.id;
     identity.generation = previous.generation;
     return identity;

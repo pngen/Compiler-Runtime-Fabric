@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "crf/digest.hpp"
@@ -124,10 +125,18 @@ class CRF_API PersistenceStore {
   CRF_NODISCARD Result<std::uint64_t> append(RecordKind kind, std::string payload);
   /// Durably record the runtime epoch. Written once per runtime start.
   CRF_NODISCARD Result<std::uint64_t> record_epoch(std::uint64_t epoch);
-  /// Rotate the journal into a snapshot and start a fresh journal. The snapshot
-  /// is written to a temporary file and atomically renamed.
+  /// Write a snapshot beside the journal. The snapshot is written to a temporary
+  /// file, flushed to stable storage, and atomically renamed.
   CRF_NODISCARD VoidResult write_snapshot(std::string payload, std::uint64_t sequence);
   CRF_NODISCARD Result<std::optional<std::string>> read_snapshot() const;
+  /// Start a fresh journal that holds the epoch and the given records only. The
+  /// journal is replaced atomically: a crash or a failure leaves the previous one.
+  CRF_NODISCARD VoidResult rotate(std::uint64_t epoch,
+                                  const std::vector<std::pair<RecordKind, std::string>>& records);
+
+  /// True when the journal has used up half of one of its ceilings.
+  CRF_NODISCARD bool rotation_due() const noexcept;
+
   CRF_NODISCARD Result<DurableState> load() const;
 
   CRF_NODISCARD std::uint64_t last_sequence() const noexcept;

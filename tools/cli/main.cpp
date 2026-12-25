@@ -4,6 +4,7 @@
 // deterministic: identical state renders identical text.
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -35,6 +36,14 @@ CRF_NODISCARD std::filesystem::path cli_scratch_directory() {
   const std::filesystem::path path = std::filesystem::temp_directory_path(ec) / "crf-cli-demo";
   std::filesystem::create_directories(path, ec);
   return path;
+}
+
+/// Read a whole decimal number. Anything else, a sign, a suffix or a value above
+/// the limit, is no number.
+CRF_NODISCARD bool parse_number(const std::string& text, std::uint64_t limit, std::uint64_t& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, out);
+  return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end && out <= limit;
 }
 
 int usage() {
@@ -124,12 +133,13 @@ class Cli {
 
   CRF_NODISCARD Result<Message> call(MessageType type, std::string payload) {
     const std::size_t colon = globals_.coordinator.rfind(':');
-    if (colon == std::string::npos) {
+    std::uint64_t number = 0;
+    if (colon == std::string::npos ||
+        !parse_number(globals_.coordinator.substr(colon + 1), 65535, number)) {
       return Status(StatusCode::invalid_argument, "--coordinator expects HOST:PORT");
     }
     const std::string host = globals_.coordinator.substr(0, colon);
-    const std::uint16_t port =
-        static_cast<std::uint16_t>(std::stoi(globals_.coordinator.substr(colon + 1)));
+    const std::uint16_t port = static_cast<std::uint16_t>(number);
     Result<std::unique_ptr<FramedConnection>> connection =
         FramedConnection::connect(host, port, ConnectionOptions{});
     if (!connection) return connection.status();
@@ -159,8 +169,10 @@ class Cli {
 
 void print_explanation(const Explanation& explanation) { std::printf("%s", explanation.render().c_str()); }
 
-CRF_NODISCARD std::uint64_t parse_u64(const std::string& text) {
-  return std::strtoull(text.c_str(), nullptr, 10);
+/// Report why a command has no runtime to work with.
+int no_runtime(const Status& status) {
+  std::fprintf(stderr, "crf_cli: %s\n", status.to_string().c_str());
+  return 1;
 }
 
 CRF_NODISCARD bool parse_family(const std::string& text, ToolchainFamily& out) {
@@ -239,22 +251,28 @@ int command_session(Cli& cli, int argc, char** argv, int index) {
   const std::string action = argv[index];
   if (action == "list") {
     if (cli.remote()) {
-      const Result<Message> reply = cli.call(MessageType::session_list, std::string{});
+      const Result<Message> reply = cli.call(MessageType::list_sessions, std::string{});
       if (!reply) {
         std::fprintf(stderr, "crf_cli: %s\n", reply.status().to_string().c_str());
         return 1;
       }
-      CanonicalReader reader(reply.value().payload);
-      std::string blob;
-      (void)reader.text(blob, 1u << 24);
-      CanonicalReader list(blob);
+      const auto malformed = []() {
+        std::fprintf(stderr, "crf_cli: the coordinator sent a malformed session list\n");
+        return 1;
+      };
+      FieldReader fields(reply.value().payload);
+      const Result<bool> field = fields.next();
+      if (!field || !field.value() || fields.id() != 1) return malformed();
+      const Result<std::string> blob = fields.as_blob();
+      if (!blob) return malformed();
+      CanonicalReader list(blob.value());
       std::uint64_t count = 0;
-      (void)list.u64(count);
+      if (!list.u64(count)) return malformed();
       for (std::uint64_t i = 0; i < count; ++i) {
         std::string encoded;
-        if (!list.text(encoded, 1u << 24)) break;
+        if (!list.text(encoded, 1u << 24)) return malformed();
         const Result<CompilerSession> session = decode_session(encoded);
-        if (!session) break;
+        if (!session) return malformed();
         std::printf("%s state=%s phases=%llu adapter=%s\n",
                     session.value().id.to_string().c_str(),
                     std::string(to_string(session.value().state)).c_str(),
@@ -264,7 +282,7 @@ int command_session(Cli& cli, int argc, char** argv, int index) {
       return 0;
     }
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     for (const CompilerSession& session : runtime.value()->list_sessions()) {
       std::printf("%s state=%s generation=%s phases=%llu adapter=%s\n",
                   session.id.to_string().c_str(), std::string(to_string(session.state)).c_str(),
@@ -298,7 +316,7 @@ int command_session(Cli& cli, int argc, char** argv, int index) {
       return 0;
     }
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     print_explanation(explain_session(*runtime.value(), id));
     return 0;
   }
@@ -341,14 +359,21 @@ int command_session(Cli& cli, int argc, char** argv, int index) {
       }
       std::printf("session %s state=%s\n", session.value().id.to_string().c_str(),
                   std::string(to_string(session.value().state)).c_str());
-      if (session.value().candidate_present) {
-        std::printf("candidate %s sha256=%s\n", session.value().candidate.path.string().c_str(),
-                    session.value().candidate.content.to_hex().c_str());
+      // A session that did not commit handed nothing back, even when an image was
+      // linked before a later phase failed.
+      if (session.value().state != SessionState::committed ||
+          !session.value().candidate_present) {
+        std::printf("status %s detail=%s\n",
+                    std::string(to_string(session.value().state)).c_str(),
+                    session.value().failure_detail.c_str());
+        return 1;
       }
+      std::printf("candidate %s sha256=%s\n", session.value().candidate.path.string().c_str(),
+                  session.value().candidate.content.to_hex().c_str());
       return 0;
     }
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     const Result<Ref<ToolchainId>> toolchain = runtime.value()->discover_toolchain(family);
     if (!toolchain) {
       std::printf("REFUSED %s\n", toolchain.status().to_string().c_str());
@@ -389,7 +414,7 @@ int command_session(Cli& cli, int argc, char** argv, int index) {
   if (action == "cancel" || action == "retire") {
     if (index + 2 >= argc) return usage();
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     const CompilerSessionId id = CompilerSessionId::parse(argv[index + 1]);
     const std::string reason = join_from(argc, argv, index + 2);
     const VoidResult outcome = action == "cancel" ? runtime.value()->cancel_session(id, reason)
@@ -410,7 +435,7 @@ int command_phase(Cli& cli, int argc, char** argv, int index) {
   if (action == "list") {
     if (index + 1 >= argc) return usage();
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     const Result<CompilerSession> session =
         runtime.value()->require_session(CompilerSessionId::parse(argv[index + 1]));
     if (!session) {
@@ -433,13 +458,13 @@ int command_phase(Cli& cli, int argc, char** argv, int index) {
   const CompilerPhaseId phase = CompilerPhaseId::parse(argv[index + 2]);
   if (action == "show") {
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     print_explanation(explain_phase(*runtime.value(), session, phase));
     return 0;
   }
   if (action == "authority") {
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     print_explanation(explain_authority(*runtime.value(), session, phase));
     return 0;
   }
@@ -465,7 +490,7 @@ int command_phase(Cli& cli, int argc, char** argv, int index) {
       return report.value().committed() ? 0 : 1;
     }
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     const Result<PhaseRunReport> report = action == "start"
                                               ? runtime.value()->run_phase(session, phase)
                                               : runtime.value()->retry_phase(session, phase);
@@ -484,7 +509,7 @@ int command_phase(Cli& cli, int argc, char** argv, int index) {
   if (action == "cancel") {
     if (index + 3 >= argc) return usage();
     Result<Runtime*> runtime = cli.runtime();
-    if (!runtime) return 1;
+    if (!runtime) return no_runtime(runtime.status());
     const VoidResult cancelled =
         runtime.value()->cancel_phase(session, phase, join_from(argc, argv, index + 3));
     if (!cancelled) {
@@ -586,7 +611,7 @@ int command_artifact(Cli& cli, int argc, char** argv, int index) {
 int command_diagnostics(Cli& cli, int argc, char** argv, int index) {
   if (index + 1 >= argc) return usage();
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   print_explanation(
       explain_diagnostics(*runtime.value(), DiagnosticSetId::parse(argv[index + 1])));
   return 0;
@@ -597,7 +622,7 @@ int command_recovery(Cli& cli, int argc, char** argv, int index) {
   const std::string action = argv[index];
   if (index + 2 >= argc) return usage();
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   const CompilerSessionId session = CompilerSessionId::parse(argv[index + 2]);
   if (action == "explain") {
     print_explanation(explain_recovery(*runtime.value(), session));
@@ -621,7 +646,7 @@ int command_recovery(Cli& cli, int argc, char** argv, int index) {
 int command_provenance(Cli& cli, int argc, char** argv, int index) {
   if (index + 1 >= argc) return usage();
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   print_explanation(
       explain_provenance(*runtime.value(), IntermediateArtifactId::parse(argv[index + 1])));
   return 0;
@@ -643,7 +668,7 @@ int command_audit(Cli& cli) {
     return report.value().zero_violations() ? 0 : 1;
   }
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   const Result<AuditReport> report = runtime.value()->audit();
   if (!report) {
     std::fprintf(stderr, "crf_cli: %s\n", report.status().to_string().c_str());
@@ -664,7 +689,7 @@ int command_snapshot(Cli& cli) {
     return 0;
   }
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   const VoidResult written = runtime.value()->snapshot();
   if (!written) {
     std::printf("REFUSED %s\n", written.status().to_string().c_str());
@@ -676,7 +701,7 @@ int command_snapshot(Cli& cli) {
 
 int command_verify(Cli& cli) {
   Result<Runtime*> runtime = cli.runtime();
-  if (!runtime) return 1;
+  if (!runtime) return no_runtime(runtime.status());
   const Result<DurableState> state = runtime.value()->durable_state();
   if (!state) {
     std::printf("REFUSED %s\n", state.status().to_string().c_str());
@@ -713,8 +738,11 @@ int command_demo(Cli& cli, int argc, char** argv, int index) {
     const char* text =
         "#include <cstdio>\n"
         "int main() { std::printf(\"CRF-DEMO-OK\\n\"); return 0; }\n";
-    std::fwrite(text, 1, std::strlen(text), file);
-    std::fclose(file);
+    const bool written = std::fwrite(text, 1, std::strlen(text), file) == std::strlen(text);
+    if (std::fclose(file) != 0 || !written) {
+      std::fprintf(stderr, "crf_cli: could not write the demo source\n");
+      return 1;
+    }
   }
   const Result<Ref<ToolchainId>> toolchain =
       runtime.value()->discover_toolchain(ToolchainFamily::msvc);
@@ -752,9 +780,13 @@ int main(int argc, char** argv) {
   int index = 1;
   for (; index < argc; ++index) {
     const std::string argument = argv[index];
-    const auto value = [&argc, &argv, &index]() -> std::string {
-      return index + 1 < argc ? std::string(argv[++index]) : std::string{};
-    };
+    if ((argument == "--state" || argument == "--workspaces" || argument == "--coordinator" ||
+         argument == "--name") &&
+        (index + 1 >= argc || argv[index + 1][0] == '\0')) {
+      std::fprintf(stderr, "crf_cli: %s expects a value\n", argument.c_str());
+      return 2;
+    }
+    const auto value = [&argv, &index]() -> std::string { return argv[++index]; };
     if (argument == "--state") {
       globals.state_directory = value();
       continue;
@@ -771,7 +803,10 @@ int main(int argc, char** argv) {
       globals.runtime_name = value();
       continue;
     }
-    if (argument == "--help" || argument == "-h") return usage();
+    if (argument == "--help" || argument == "-h") {
+      (void)usage();
+      return 0;
+    }
     if (argument == "version") {
       std::printf("Compiler Runtime Fabric %s (protocol %u.%u)\n", version_string,
                   protocol_version_major, protocol_version_minor);
@@ -805,14 +840,14 @@ int main(int argc, char** argv) {
   if (command == "explain") {
     if (index + 2 < argc && std::string(argv[index + 1]) == "session") {
       Result<Runtime*> runtime = cli.runtime();
-      if (!runtime) return 1;
+      if (!runtime) return no_runtime(runtime.status());
       print_explanation(
           explain_session(*runtime.value(), CompilerSessionId::parse(argv[index + 2])));
       return 0;
     }
     if (index + 1 < argc && std::string(argv[index + 1]) == "runtime") {
       Result<Runtime*> runtime = cli.runtime();
-      if (!runtime) return 1;
+      if (!runtime) return no_runtime(runtime.status());
       print_explanation(explain_runtime(*runtime.value()));
       return 0;
     }

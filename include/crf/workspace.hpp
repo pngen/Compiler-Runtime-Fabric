@@ -25,6 +25,9 @@ struct CRF_API Workspace {
   CompilerPhaseGeneration phase_generation{};
   Digest marker_digest{};
   bool valid = false;
+  /// Copied from the options of the manager that created or opened it.
+  std::size_t max_relative_depth = 32;
+  bool reject_reparse_points = true;
 
   CRF_NODISCARD std::filesystem::path inputs_directory() const;
   CRF_NODISCARD std::filesystem::path outputs_directory() const;

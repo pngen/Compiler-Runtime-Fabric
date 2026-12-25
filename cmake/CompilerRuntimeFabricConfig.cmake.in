@@ -12,6 +12,8 @@ else()
       "Compiler Runtime Fabric 1.0.0 ships a Windows process backend only")
 endif()
 
+find_dependency(Threads)
+
 include("${CMAKE_CURRENT_LIST_DIR}/CompilerRuntimeFabricTargets.cmake")
 
 check_required_components(CompilerRuntimeFabric)

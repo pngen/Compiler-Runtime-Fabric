@@ -22,9 +22,11 @@ constexpr std::size_t kRecordHeaderBytes = 40;
 constexpr char kSnapshotMagic[8] = {'C', 'R', 'F', 'S', 'N', 'P', '0', '1'};
 constexpr std::size_t kSnapshotHeaderBytes = 32;
 
-constexpr std::size_t kMaxStringBytes = 8192;
-constexpr std::size_t kMaxPathBytes = 32768;
 constexpr std::size_t kMaxBlobBytes = 4u << 20;
+// Whatever fits into a record can be read back: the encoder does not shorten
+// texts, so the decoder accepts every length a record can carry.
+constexpr std::size_t kMaxStringBytes = kMaxBlobBytes;
+constexpr std::size_t kMaxPathBytes = kMaxBlobBytes;
 constexpr std::size_t kMaxCollection = 1u << 16;
 
 void put_u16(char* target, std::uint16_t value) {
@@ -574,9 +576,9 @@ Result<DiagnosticSet> decode_diagnostic_set(std::string_view bytes) {
   set.process_crashed = dec.b();
   set.error_count = dec.u32();
   set.warning_count = dec.u32();
-  set.raw_stdout_tail = dec.str(DiagnosticSet::kMaxRawTailBytes);
-  set.raw_stderr_tail = dec.str(DiagnosticSet::kMaxRawTailBytes);
-  const std::size_t entry_count = dec.collection(DiagnosticSet::kMaxEntries);
+  set.raw_stdout_tail = dec.str();
+  set.raw_stderr_tail = dec.str();
+  const std::size_t entry_count = dec.collection();
   for (std::size_t i = 0; i < entry_count && dec.good(); ++i) {
     Diagnostic entry;
     decode_diagnostic(dec, entry);
@@ -828,7 +830,7 @@ Result<CompilerSession> decode_session(std::string_view bytes) {
   session.ir_generation = IRGeneration::from_value(dec.u64());
   session.adapter_name = dec.str();
   session.final_artifact_name = dec.str();
-  const std::size_t option_count = dec.collection(1024);
+  const std::size_t option_count = dec.collection();
   for (std::size_t i = 0; i < option_count && dec.good(); ++i) {
     EnvironmentVariable option;
     option.name = dec.str();
@@ -943,18 +945,22 @@ struct JournalScan {
   std::string detail;
 };
 
+/// `unreadable` is not `missing`: a file that exists but cannot be read in full
+/// must never be taken for an absent or a shorter one.
 CRF_NODISCARD std::vector<char> read_whole_file(const std::filesystem::path& path, std::size_t bound,
-                                                bool& too_large, bool& missing) {
+                                                bool& too_large, bool& missing, bool& unreadable) {
   too_large = false;
   missing = false;
+  unreadable = false;
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec) || ec) {
-    missing = true;
+  if (!std::filesystem::exists(path, ec)) {
+    missing = !ec;
+    unreadable = static_cast<bool>(ec);
     return {};
   }
   const std::uintmax_t size = std::filesystem::file_size(path, ec);
   if (ec) {
-    missing = true;
+    unreadable = true;
     return {};
   }
   if (size > bound) {
@@ -963,13 +969,16 @@ CRF_NODISCARD std::vector<char> read_whole_file(const std::filesystem::path& pat
   }
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
-    missing = true;
+    unreadable = true;
     return {};
   }
   std::vector<char> bytes(static_cast<std::size_t>(size));
   if (size != 0) {
     stream.read(bytes.data(), static_cast<std::streamsize>(size));
-    bytes.resize(static_cast<std::size_t>(stream.gcount()));
+    if (static_cast<std::uintmax_t>(stream.gcount()) != size) {
+      unreadable = true;
+      return {};
+    }
   }
   return bytes;
 }
@@ -1108,17 +1117,93 @@ CRF_NODISCARD JournalScan scan_journal(std::string_view bytes, const Persistence
 
 }  // namespace
 
+namespace {
+
+CRF_NODISCARD std::string journal_record_bytes(RecordKind kind, std::uint64_t sequence,
+                                               std::string_view payload) {
+  std::string record(kRecordHeaderBytes, '\0');
+  put_u32(record.data(), kRecordMagic);
+  put_u16(record.data() + 4, kPersistenceSchemaVersion);
+  put_u16(record.data() + 6, static_cast<std::uint16_t>(kind));
+  put_u64(record.data() + 8, sequence);
+  put_u64(record.data() + 16, wall_nanos());
+  put_u32(record.data() + 24, static_cast<std::uint32_t>(payload.size()));
+  put_u32(record.data() + 28, crc32c(payload));
+  put_u32(record.data() + 32, crc32c(std::string_view(record.data(), 32)));
+  put_u32(record.data() + 36, 0);
+  record.append(payload);
+  return record;
+}
+
+/// Open a file for writing. A program that looks at it for a moment (a virus
+/// scanner, a backup) delays this instead of making a save fail.
+CRF_NODISCARD HANDLE open_patiently(const std::filesystem::path& path, DWORD access, DWORD share,
+                                    DWORD disposition) {
+  for (int attempt = 0;; ++attempt) {
+    const HANDLE file = ::CreateFileW(path.c_str(), access, share, nullptr, disposition,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE || attempt == 50) return file;
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) return file;
+    ::Sleep(10);
+  }
+}
+
+CRF_NODISCARD HANDLE open_journal(const std::filesystem::path& path, DWORD disposition) {
+  return open_patiently(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, disposition);
+}
+
+/// Write a file and flush it to the device before it may replace another one.
+CRF_NODISCARD bool write_file_flushed(const std::filesystem::path& path, std::string_view bytes) {
+  const HANDLE file = open_patiently(path, GENERIC_WRITE, 0, CREATE_ALWAYS);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  bool ok = true;
+  std::size_t written = 0;
+  while (ok && written < bytes.size()) {
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - written, 1u << 20));
+    DWORD done = 0;
+    ok = ::WriteFile(file, bytes.data() + written, chunk, &done, nullptr) != 0 && done != 0;
+    written += done;
+  }
+  ok = ok && ::FlushFileBuffers(file) != 0;
+  return ::CloseHandle(file) != 0 && ok;
+}
+
+/// Replace a file atomically. Another program that has the target open for a
+/// moment (a virus scanner, a backup) delays the replacement instead of failing it.
+CRF_NODISCARD bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    if (::MoveFileExW(from.c_str(), to.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return true;
+    }
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) break;
+    ::Sleep(10);
+  }
+  std::error_code ec;
+  std::filesystem::remove(from, ec);
+  return false;
+}
+
+}  // namespace
+
 struct PersistenceStore::Impl {
   PersistenceOptions options;
   std::filesystem::path journal;
   std::filesystem::path snapshot;
   std::filesystem::path snapshot_temp;
+  std::filesystem::path journal_temp;
   HANDLE handle = INVALID_HANDLE_VALUE;
   std::uint64_t last_sequence = 0;
   std::uint64_t bytes = 0;
   std::uint64_t created_nanos = 0;
   std::uint64_t epoch = 0;
   std::size_t appends = 0;
+  /// Records the journal holds; a load refuses more than the configured ceiling.
+  std::size_t records = 0;
+  /// Bytes of a failed append may be in the file behind `bytes`.
+  bool tail_dirty = false;
   mutable std::mutex mutex;
 
   ~Impl() {
@@ -1182,6 +1267,19 @@ struct PersistenceStore::Impl {
     }
     return VoidResult{};
   }
+
+  /// Remove what a failed append left behind the last good record. A refused
+  /// record must not come back at the next load, and a fragment of it must not
+  /// end up in the middle of the journal.
+  CRF_NODISCARD VoidResult cut_dirty_tail() {
+    if (!tail_dirty) return VoidResult{};
+    const VoidResult truncated = truncate_to(bytes);
+    if (!truncated) return truncated.status();
+    const VoidResult flushed = flush();
+    if (!flushed) return flushed.status();
+    tail_dirty = false;
+    return VoidResult{};
+  }
 };
 
 PersistenceStore::PersistenceStore() : impl_(std::make_unique<Impl>()) {}
@@ -1222,10 +1320,10 @@ Result<std::unique_ptr<PersistenceStore>> PersistenceStore::open(PersistenceOpti
       normalize_path(store->impl_->options.directory / (store->impl_->options.name + ".crfsnapshot"));
   store->impl_->snapshot_temp = normalize_path(store->impl_->options.directory /
                                                (store->impl_->options.name + ".crfsnapshot.tmp"));
+  store->impl_->journal_temp = normalize_path(store->impl_->options.directory /
+                                              (store->impl_->options.name + ".crfjournal.tmp"));
 
-  const HANDLE handle = ::CreateFileW(store->impl_->journal.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+  const HANDLE handle = open_journal(store->impl_->journal, OPEN_ALWAYS);
   if (handle == INVALID_HANDLE_VALUE) {
     return Status(StatusCode::persistence_io,
                   "journal could not be opened: " + store->impl_->journal.string() +
@@ -1234,8 +1332,23 @@ Result<std::unique_ptr<PersistenceStore>> PersistenceStore::open(PersistenceOpti
   store->impl_->handle = handle;
 
   const std::uint64_t size = store->impl_->file_size();
-  if (size == 0) {
-    const std::string header = journal_header_bytes(0, wall_nanos());
+  bool interrupted_creation = false;
+  if (size != 0 && size < kJournalHeaderBytes) {
+    // A crash while the journal was created leaves a part of its header. No
+    // record can exist yet, so the creation is completed.
+    char head[sizeof(kJournalMagic)] = {};
+    DWORD got = 0;
+    const DWORD wanted = static_cast<DWORD>(std::min<std::uint64_t>(size, sizeof(head)));
+    interrupted_creation = ::ReadFile(handle, head, wanted, &got, nullptr) != 0 && got == wanted &&
+                           std::memcmp(head, kJournalMagic, wanted) == 0;
+    if (!interrupted_creation) {
+      return Status(StatusCode::persistence_corrupt,
+                    "existing journal is not trustworthy: journal header is incomplete");
+    }
+  }
+  if (size == 0 || interrupted_creation) {
+    store->impl_->created_nanos = wall_nanos();
+    const std::string header = journal_header_bytes(0, store->impl_->created_nanos);
     const VoidResult written = store->impl_->write_at(0, header);
     if (!written) return written.status();
     const VoidResult flushed = store->impl_->flush();
@@ -1250,7 +1363,8 @@ Result<std::unique_ptr<PersistenceStore>> PersistenceStore::open(PersistenceOpti
   const Result<DurableState> existing = store->load();
   if (!existing) return existing.status();
   if (!existing.value().trustworthy()) {
-    return Status(StatusCode::persistence_corrupt,
+    return Status(existing.value().outcome == LoadOutcome::io_error ? StatusCode::persistence_io
+                                                                    : StatusCode::persistence_corrupt,
                   "existing journal is not trustworthy: " + existing.value().detail);
   }
   const std::uint64_t valid = static_cast<std::uint64_t>(kJournalHeaderBytes) +
@@ -1266,6 +1380,7 @@ Result<std::unique_ptr<PersistenceStore>> PersistenceStore::open(PersistenceOpti
   store->impl_->epoch = existing.value().runtime_epoch;
   store->impl_->created_nanos = existing.value().created_at_nanos;
   store->impl_->bytes = valid;
+  store->impl_->records = existing.value().records.size();
   return store;
 }
 
@@ -1289,32 +1404,30 @@ Result<std::uint64_t> PersistenceStore::append(RecordKind kind, std::string payl
     return Status(StatusCode::persistence_bounds_exceeded,
                   "journal size ceiling reached; rotate the snapshot before appending");
   }
+  if (impl_->records >= impl_->options.max_records_per_load) {
+    return Status(StatusCode::persistence_bounds_exceeded,
+                  "journal record ceiling reached; rotate the snapshot before appending");
+  }
+  if (const VoidResult clean = impl_->cut_dirty_tail(); !clean) return clean.status();
 
   const std::uint64_t sequence = impl_->last_sequence + 1;
-  const std::uint64_t at = wall_nanos();
-  std::string record(kRecordHeaderBytes, '\0');
-  put_u32(record.data(), kRecordMagic);
-  put_u16(record.data() + 4, kPersistenceSchemaVersion);
-  put_u16(record.data() + 6, static_cast<std::uint16_t>(kind));
-  put_u64(record.data() + 8, sequence);
-  put_u64(record.data() + 16, at);
-  put_u32(record.data() + 24, static_cast<std::uint32_t>(payload.size()));
-  put_u32(record.data() + 28, crc32c(std::string_view(payload)));
-  put_u32(record.data() + 32, crc32c(std::string_view(record.data(), 32)));
-  put_u32(record.data() + 36, 0);
-  record.append(payload);
+  const std::string record = journal_record_bytes(kind, sequence, payload);
 
   // One write call per record: a crash can only ever leave a prefix of the
   // record on disk, which the loader recognises as a torn tail.
-  const VoidResult written = impl_->write_at(impl_->bytes, record);
-  if (!written) return written.status();
-  if (impl_->options.durable_appends) {
-    const VoidResult flushed = impl_->flush();
-    if (!flushed) return flushed.status();
+  impl_->tail_dirty = true;
+  VoidResult stored = impl_->write_at(impl_->bytes, record);
+  if (stored && impl_->options.durable_appends) stored = impl_->flush();
+  if (!stored) {
+    const VoidResult cut = impl_->cut_dirty_tail();
+    (void)cut;   // tried again before the next append
+    return stored.status();
   }
+  impl_->tail_dirty = false;
   impl_->bytes += record.size();
   impl_->last_sequence = sequence;
   ++impl_->appends;
+  ++impl_->records;
   return sequence;
 }
 
@@ -1329,8 +1442,68 @@ Result<std::uint64_t> PersistenceStore::record_epoch(std::uint64_t epoch) {
   return sequence;
 }
 
+bool PersistenceStore::rotation_due() const noexcept {
+  const std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->bytes > impl_->options.max_journal_bytes / 2 ||
+         impl_->records > impl_->options.max_records_per_load / 2;
+}
+
+VoidResult PersistenceStore::rotate(
+    std::uint64_t epoch, const std::vector<std::pair<RecordKind, std::string>>& records) {
+  const std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->handle == INVALID_HANDLE_VALUE) {
+    return Status(StatusCode::persistence_io, "journal is not open");
+  }
+  // Sequences continue: they identify a record for the life of the store.
+  std::uint64_t sequence = impl_->last_sequence;
+  std::string file = journal_header_bytes(epoch, impl_->created_nanos);
+  std::string epoch_payload(8, '\0');
+  put_u64(epoch_payload.data(), epoch);
+  file.append(journal_record_bytes(RecordKind::epoch_advanced, ++sequence, epoch_payload));
+  for (const auto& [kind, payload] : records) {
+    if (payload.size() > impl_->options.max_record_bytes) {
+      return Status(StatusCode::persistence_bounds_exceeded,
+                    "record payload exceeds the configured ceiling");
+    }
+    file.append(journal_record_bytes(kind, ++sequence, payload));
+  }
+  if (file.size() > impl_->options.max_journal_bytes ||
+      records.size() + 1 > impl_->options.max_records_per_load) {
+    return Status(StatusCode::persistence_bounds_exceeded,
+                  "the current state alone exceeds the journal ceiling");
+  }
+  if (!write_file_flushed(impl_->journal_temp, file)) {
+    std::error_code ec;
+    std::filesystem::remove(impl_->journal_temp, ec);
+    return Status(StatusCode::persistence_io, "fresh journal could not be written");
+  }
+  // The open handle does not share deletion, so it is closed for the replacement
+  // and opened again whether or not the replacement succeeded.
+  ::CloseHandle(impl_->handle);
+  const bool replaced = replace_file(impl_->journal_temp, impl_->journal);
+  impl_->handle = open_journal(impl_->journal, OPEN_EXISTING);
+  for (int attempt = 0; attempt < 200 && impl_->handle == INVALID_HANDLE_VALUE; ++attempt) {
+    ::Sleep(10);
+    impl_->handle = open_journal(impl_->journal, OPEN_EXISTING);
+  }
+  if (replaced) {
+    impl_->bytes = file.size();
+    impl_->last_sequence = sequence;
+    impl_->records = records.size() + 1;
+    impl_->epoch = epoch;
+    impl_->tail_dirty = false;
+  }
+  if (impl_->handle == INVALID_HANDLE_VALUE) {
+    return Status(StatusCode::persistence_io, "journal could not be opened after its rotation");
+  }
+  if (!replaced) return Status(StatusCode::persistence_io, "journal replacement failed");
+  return VoidResult{};
+}
+
 VoidResult PersistenceStore::write_snapshot(std::string payload, std::uint64_t sequence) {
-  if (payload.size() > impl_->options.max_record_bytes) {
+  // A snapshot holds every session, so the bound of the whole journal applies to
+  // it, not the bound of one record.
+  if (payload.size() > impl_->options.max_journal_bytes || payload.size() > 0xFFFFFFFFull) {
     return Status(StatusCode::persistence_bounds_exceeded, "snapshot exceeds the configured ceiling");
   }
   std::string file(kSnapshotHeaderBytes, '\0');
@@ -1344,23 +1517,16 @@ VoidResult PersistenceStore::write_snapshot(std::string payload, std::uint64_t s
   put_u32(file.data() + 28, crc32c(std::string_view(file.data(), 28)));
   file.append(payload);
 
-  {
-    std::ofstream stream(impl_->snapshot_temp, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-      return Status(StatusCode::persistence_io, "snapshot temporary file could not be created");
-    }
-    stream.write(file.data(), static_cast<std::streamsize>(file.size()));
-    stream.flush();
-    if (!stream) {
-      return Status(StatusCode::persistence_io, "snapshot write failed");
-    }
+  // The contents reach the device before the rename does: otherwise a power loss
+  // could leave the new name with empty contents and the old snapshot gone.
+  if (!write_file_flushed(impl_->snapshot_temp, file)) {
+    std::error_code ec;
+    std::filesystem::remove(impl_->snapshot_temp, ec);
+    return Status(StatusCode::persistence_io, "snapshot write failed");
   }
   // Atomic replacement: a reader either sees the previous snapshot or the new
   // one, never a partially written file.
-  if (::MoveFileExW(impl_->snapshot_temp.c_str(), impl_->snapshot.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    std::error_code ec;
-    std::filesystem::remove(impl_->snapshot_temp, ec);
+  if (!replace_file(impl_->snapshot_temp, impl_->snapshot)) {
     return Status(StatusCode::persistence_io, "snapshot replacement failed");
   }
   return VoidResult{};
@@ -1369,10 +1535,12 @@ VoidResult PersistenceStore::write_snapshot(std::string payload, std::uint64_t s
 Result<std::optional<std::string>> PersistenceStore::read_snapshot() const {
   bool too_large = false;
   bool missing = false;
+  bool unreadable = false;
   const std::vector<char> bytes =
-      read_whole_file(impl_->snapshot, impl_->options.max_record_bytes + kSnapshotHeaderBytes,
-                      too_large, missing);
+      read_whole_file(impl_->snapshot, impl_->options.max_journal_bytes + kSnapshotHeaderBytes,
+                      too_large, missing, unreadable);
   if (missing) return std::optional<std::string>{};
+  if (unreadable) return Status(StatusCode::persistence_io, "snapshot could not be read");
   if (too_large) {
     return Status(StatusCode::persistence_bounds_exceeded, "snapshot exceeds the configured ceiling");
   }
@@ -1390,7 +1558,7 @@ Result<std::optional<std::string>> PersistenceStore::read_snapshot() const {
     return Status(StatusCode::persistence_corrupt, "snapshot header checksum failed");
   }
   const std::uint32_t payload_length = get_u32(view.data() + 12);
-  if (payload_length > impl_->options.max_record_bytes) {
+  if (payload_length > impl_->options.max_journal_bytes) {
     return Status(StatusCode::persistence_bounds_exceeded, "snapshot payload is too large");
   }
   if (view.size() - kSnapshotHeaderBytes < payload_length) {
@@ -1406,10 +1574,16 @@ Result<std::optional<std::string>> PersistenceStore::read_snapshot() const {
 Result<DurableState> PersistenceStore::load() const {
   bool too_large = false;
   bool missing = false;
-  const std::vector<char> bytes =
-      read_whole_file(impl_->journal, impl_->options.max_journal_bytes, too_large, missing);
+  bool unreadable = false;
+  const std::vector<char> bytes = read_whole_file(impl_->journal, impl_->options.max_journal_bytes,
+                                                  too_large, missing, unreadable);
 
   DurableState state;
+  if (unreadable) {
+    state.outcome = LoadOutcome::io_error;
+    state.detail = "journal could not be read";
+    return state;
+  }
   if (missing) {
     state.outcome = LoadOutcome::empty;
     state.detail = "journal does not exist";
@@ -1449,15 +1623,15 @@ VoidResult PersistenceStore::reset() {
   std::filesystem::remove(impl_->journal, ec);
   std::filesystem::remove(impl_->snapshot, ec);
   std::filesystem::remove(impl_->snapshot_temp, ec);
+  std::filesystem::remove(impl_->journal_temp, ec);
 
-  const HANDLE handle = ::CreateFileW(impl_->journal.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                      FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+  const HANDLE handle = open_journal(impl_->journal, CREATE_ALWAYS);
   if (handle == INVALID_HANDLE_VALUE) {
     return Status(StatusCode::persistence_io, "journal could not be recreated");
   }
   impl_->handle = handle;
-  const std::string header = journal_header_bytes(0, wall_nanos());
+  impl_->created_nanos = wall_nanos();
+  const std::string header = journal_header_bytes(0, impl_->created_nanos);
   const VoidResult written = impl_->write_at(0, header);
   if (!written) return written.status();
   const VoidResult flushed = impl_->flush();
@@ -1465,6 +1639,8 @@ VoidResult PersistenceStore::reset() {
   impl_->last_sequence = 0;
   impl_->bytes = kJournalHeaderBytes;
   impl_->appends = 0;
+  impl_->records = 0;
+  impl_->tail_dirty = false;
   return VoidResult{};
 }
 
@@ -1512,8 +1688,8 @@ std::vector<EnvironmentVariable> decode_environment_variables(Decoder& dec) {
   const std::size_t count = dec.collection(4096);
   for (std::size_t i = 0; i < count && dec.good(); ++i) {
     EnvironmentVariable variable;
-    variable.name = dec.str(4096);
-    variable.value = dec.str(1u << 20);
+    variable.name = dec.str();
+    variable.value = dec.str();
     variables.push_back(std::move(variable));
   }
   return variables;
@@ -1553,10 +1729,10 @@ EnvironmentSpec decode_environment_spec(Decoder& dec) {
   decode_paths(spec.toolkit_roots);
   const std::size_t inherited = dec.collection(4096);
   for (std::size_t i = 0; i < inherited && dec.good(); ++i) {
-    spec.inherited_variables.push_back(dec.str(1024));
+    spec.inherited_variables.push_back(dec.str());
   }
   spec.locale_policy = static_cast<LocalePolicy>(dec.u8());
-  spec.locale_name = dec.str(256);
+  spec.locale_name = dec.str();
   spec.deterministic_controls = dec.b();
   return spec;
 }
@@ -1585,7 +1761,7 @@ PolicySpec decode_policy_spec(Decoder& dec) {
   spec.reproducibility = static_cast<ReproducibilityPolicy>(dec.u8());
   spec.max_retries_per_phase = dec.u32();
   spec.max_retries_per_session = dec.u32();
-  const std::size_t classes = dec.collection(64);
+  const std::size_t classes = dec.collection();
   for (std::size_t i = 0; i < classes && dec.good(); ++i) {
     spec.retryable_classes.push_back(static_cast<FailureClass>(dec.u8()));
   }
@@ -1599,8 +1775,9 @@ PolicySpec decode_policy_spec(Decoder& dec) {
   spec.validation_timeout_millis = dec.u32();
   spec.run_smoke_test = dec.b();
   spec.require_content_digest = dec.b();
-  spec.max_diagnostic_entries = dec.collection(1u << 20);
-  spec.max_diagnostic_bytes_per_stream = dec.collection(1u << 30);
+  // Limits, not counts: "no limit" is a legal value.
+  spec.max_diagnostic_entries = static_cast<std::size_t>(dec.u64());
+  spec.max_diagnostic_bytes_per_stream = static_cast<std::size_t>(dec.u64());
   spec.allow_local_cache = dec.b();
   return spec;
 }
@@ -1620,11 +1797,11 @@ TargetSpec decode_target_spec(Decoder& dec) {
   TargetSpec spec;
   spec.architecture = static_cast<Architecture>(dec.u8());
   spec.os = static_cast<OperatingSystem>(dec.u8());
-  spec.triple = dec.str(256);
-  spec.cpu = dec.str(256);
-  spec.device_arch = dec.str(256);
-  spec.device_virtual_arch = dec.str(256);
-  spec.abi = dec.str(256);
+  spec.triple = dec.str();
+  spec.cpu = dec.str();
+  spec.device_arch = dec.str();
+  spec.device_virtual_arch = dec.str();
+  spec.abi = dec.str();
   spec.pointer_width_bits = dec.u32();
   return spec;
 }
@@ -1710,7 +1887,7 @@ Result<ToolchainIdentity> decode_toolchain(std::string_view bytes) {
     component.file = decode_file_identity(dec);
     const std::size_t capabilities = dec.collection(256);
     for (std::size_t c = 0; c < capabilities && dec.good(); ++c) {
-      component.command_capabilities.push_back(dec.str(4096));
+      component.command_capabilities.push_back(dec.str());
     }
     component.target_support = decode_enum_list<Architecture>(dec, 32, 4);
     component.object_formats = decode_enum_list<ObjectFormat>(dec, 32, 12);
@@ -1835,7 +2012,7 @@ Result<SourceUnit> decode_source_unit(std::string_view bytes) {
   unit.generation = SourceGeneration::from_value(dec.u64());
   unit.path = dec.path();
   unit.language = static_cast<SourceLanguage>(dec.u8());
-  unit.dialect = dec.str(256);
+  unit.dialect = dec.str();
   unit.content = dec.digest();
   unit.size_bytes = dec.u64();
   unit.redact_diagnostics = dec.b();
@@ -1895,7 +2072,7 @@ Result<ProvenanceRecord> decode_provenance(std::string_view bytes) {
   const auto reference = [&dec]() { return RawRef{dec.u64(), dec.u64()}; };
   record.id = ProvenanceId::from_value(dec.u64());
   record.generation = EvidenceGeneration::from_value(dec.u64());
-  record.kind = dec.str(256);
+  record.kind = dec.str();
   record.session = make_reference<CompilerSessionId>(reference());
   record.compilation = make_reference<CompilationId>(reference());
   record.phase = make_reference<CompilerPhaseId>(reference());
@@ -1905,17 +2082,17 @@ Result<ProvenanceRecord> decode_provenance(std::string_view bytes) {
   record.environment = make_reference<EnvironmentId>(reference());
   record.policy = make_reference<PolicyId>(reference());
   record.source = make_reference<SourceId>(reference());
-  const std::size_t input_count = dec.collection(4096);
+  const std::size_t input_count = dec.collection();
   for (std::size_t i = 0; i < input_count && dec.good(); ++i) {
     record.inputs.push_back(make_reference<IntermediateArtifactId>(reference()));
   }
-  const std::size_t output_count = dec.collection(4096);
+  const std::size_t output_count = dec.collection();
   for (std::size_t i = 0; i < output_count && dec.good(); ++i) {
     record.outputs.push_back(make_reference<IntermediateArtifactId>(reference()));
   }
-  record.adapter = dec.str(256);
+  record.adapter = dec.str();
   record.verdict = static_cast<AuthorityVerdict>(dec.u8());
-  record.detail = dec.str(ProvenanceLog::kMaxDetailBytes);
+  record.detail = dec.str();
   record.at_nanos = dec.u64();
   if (!dec.good()) return malformed("provenance body");
   if (!dec.exhausted()) return malformed("provenance has trailing bytes");

@@ -18,13 +18,6 @@ using namespace crf;
 /// header and inside the first record's header, so a mid-journal defect is made.
 constexpr std::streamoff kJournalProbeOffset = 56;
 
-CRF_NODISCARD CompileRequest simple_request(const std::filesystem::path& source) {
-  CompileRequest request;
-  request.toolchain_family = ToolchainFamily::msvc;
-  request.sources = {source};
-  return request;
-}
-
 }  // namespace
 
 CRF_TEST(core_process_execution_is_real_and_bounded) {

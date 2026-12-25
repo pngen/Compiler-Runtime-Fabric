@@ -605,6 +605,7 @@ build/tests/test_msvc --filter msvc_compile_link_execute_proof
 | `test_msvc` | real MSVC compile/link/execute and real compiler-process failure proofs |
 | `test_cuda` | real toolkit identity, distinct CUDA generations, device compilation, RTX 5090 execution and parity |
 | `test_multiprocess` | real coordinator and worker processes end to end |
+| `test_contract` | contract regressions through a scripted adapter: durable state, restart, commit, control plane, CLI |
 
 ## Install
 

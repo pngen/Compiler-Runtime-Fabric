@@ -84,7 +84,7 @@ struct CRF_API CompileRequest {
   EnvironmentSpec environment{};
   bool stage_inputs = false;
   bool run_smoke_test = true;
-  /// Adapter-specific request options, e.g. "cuda.device_arch=sm_120".
+  /// Adapter-specific request options, e.g. "msvc.standard=c++20".
   std::vector<EnvironmentVariable> adapter_options;
 
   CRF_NODISCARD Digest canonical_digest() const;

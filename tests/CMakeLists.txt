@@ -15,6 +15,7 @@ set(CRF_TEST_SUITES
   test_adversarial
   test_recovery
   test_multiprocess
+  test_contract
 )
 
 set(CRF_TEST_PRESENT "")
@@ -34,7 +35,8 @@ foreach(suite IN LISTS CRF_TEST_PRESENT)
   target_link_libraries(${suite} PRIVATE ${CRF_TEST_LIBS})
   target_include_directories(${suite} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_compile_definitions(${suite} PRIVATE
-    CRF_TEST_WORKSPACE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/crf-test-work"
+    # A folder of its own: suites run side by side and clean up behind themselves.
+    CRF_TEST_WORKSPACE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/crf-test-work/${suite}"
     CRF_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
   crf_apply_strict_options(${suite})
   crf_enable_asan(${suite})
@@ -46,4 +48,9 @@ if(TARGET crf_coordinator AND TARGET test_multiprocess)
   add_dependencies(test_multiprocess crf_coordinator crf_worker)
   target_compile_definitions(test_multiprocess PRIVATE
     CRF_TOOL_DIR="$<TARGET_FILE_DIR:crf_coordinator>")
+endif()
+if(TARGET crf_cli AND TARGET test_contract)
+  add_dependencies(test_contract crf_cli)
+  target_compile_definitions(test_contract PRIVATE
+    CRF_TOOL_DIR="$<TARGET_FILE_DIR:crf_cli>")
 endif()

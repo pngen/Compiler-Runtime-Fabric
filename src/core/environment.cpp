@@ -148,14 +148,19 @@ Digest EnvironmentSpec::canonical_digest() const {
   CanonicalWriter writer;
   writer.text(canonical_path_key(working_directory));
   writer.text(canonical_path_key(temp_directory));
+  // Every list carries its length: without it the same path as an include path
+  // or as a library path would give the same identity.
+  writer.u64(variables.size());
   for (const EnvironmentVariable& variable : variables) {
     writer.text(to_upper_ascii(variable.name));
     writer.text(variable.value);
   }
-  for (const std::filesystem::path& path : include_paths) writer.text(canonical_path_key(path));
-  for (const std::filesystem::path& path : library_paths) writer.text(canonical_path_key(path));
-  for (const std::filesystem::path& path : sdk_roots) writer.text(canonical_path_key(path));
-  for (const std::filesystem::path& path : toolkit_roots) writer.text(canonical_path_key(path));
+  for (const std::vector<std::filesystem::path>* paths :
+       {&include_paths, &library_paths, &sdk_roots, &toolkit_roots}) {
+    writer.u64(paths->size());
+    for (const std::filesystem::path& path : *paths) writer.text(canonical_path_key(path));
+  }
+  writer.u64(inherited_variables.size());
   for (const std::string& name : inherited_variables) writer.text(to_upper_ascii(name));
   writer.text(to_string(locale_policy));
   writer.text(locale_name);
@@ -219,19 +224,26 @@ Result<Ref<EnvironmentId>> EnvironmentRegistry::intern(EnvironmentSpec spec) {
   return Ref<EnvironmentId>{id, EnvironmentGeneration::initial()};
 }
 
-Result<Ref<EnvironmentId>> EnvironmentRegistry::intern_as(EnvironmentId id, EnvironmentSpec spec) {
+Result<Ref<EnvironmentId>> EnvironmentRegistry::intern_as(EnvironmentId id, EnvironmentSpec spec,
+    EnvironmentGeneration generation) {
   if (!id.present()) {
     return Status(StatusCode::invalid_identity, "environment identity is absent");
   }
   if (const VoidResult valid = spec.canonicalize(); !valid) return valid.status();
   allocator_.observe(id);
+  if (!generation.present()) generation = EnvironmentGeneration::initial();
+  // A generation never moves backwards: the newest one that was observed stays.
+  if (const auto known = entries_.find(id.value());
+      known != entries_.end() && known->second.identity.generation > generation) {
+    return Ref<EnvironmentId>{id, known->second.identity.generation};
+  }
   Entry entry;
   entry.identity.id = id;
-  entry.identity.generation = EnvironmentGeneration::initial();
+  entry.identity.generation = generation;
   entry.identity.digest = spec.canonical_digest();
   entry.identity.spec = std::move(spec);
   entries_[id.value()] = std::move(entry);
-  return Ref<EnvironmentId>{id, EnvironmentGeneration::initial()};
+  return Ref<EnvironmentId>{id, generation};
 }
 
 Result<Ref<EnvironmentId>> EnvironmentRegistry::revise(EnvironmentId id, EnvironmentSpec spec) {
@@ -321,6 +333,20 @@ Result<std::vector<EnvironmentVariable>> build_process_environment(const Environ
       out.push_back(EnvironmentVariable{name, value});
     }
   }
+
+  const auto add_missing = [&out](std::string name, std::string value) {
+    const bool present = std::any_of(out.begin(), out.end(),
+                                     [&name](const EnvironmentVariable& variable) {
+                                       return equals_ascii_ci(variable.name, name);
+                                     });
+    if (!present && !value.empty()) {
+      out.push_back(EnvironmentVariable{std::move(name), std::move(value)});
+    }
+  };
+  // The explicit inheritance allowlist. A variable the spec sets itself wins.
+  for (const std::string& name : spec.inherited_variables) add_missing(name, ambient_value(name));
+  if (spec.locale_policy == LocalePolicy::c_locale) add_missing("LC_ALL", "C");
+  if (spec.locale_policy == LocalePolicy::explicit_name) add_missing("LC_ALL", spec.locale_name);
 
   // A real tool needs a usable PATH and a temporary directory even when the
   // caller specifies neither. These defaults are loader-level conveniences for

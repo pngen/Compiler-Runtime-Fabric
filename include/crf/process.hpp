@@ -169,6 +169,7 @@ class CRF_API ProcessSupervisor {
 
   CRF_NODISCARD std::size_t live_count() const noexcept;
   CRF_NODISCARD std::vector<ProcessId> live_process_ids() const;
+  CRF_NODISCARD std::vector<Ref<InvocationId>> live_invocations() const;
   /// True when the given process identity is still the current generation owned
   /// by this supervisor. A recycled operating-system pid never satisfies this.
   CRF_NODISCARD bool is_current(ProcessId id, ProcessGeneration generation) const noexcept;

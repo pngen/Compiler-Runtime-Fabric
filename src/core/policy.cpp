@@ -110,19 +110,26 @@ Result<Ref<PolicyId>> PolicyRegistry::intern(const PolicySpec& spec) {
   return Ref<PolicyId>{id, PolicyGeneration::initial()};
 }
 
-Result<Ref<PolicyId>> PolicyRegistry::intern_as(PolicyId id, const PolicySpec& spec) {
+Result<Ref<PolicyId>> PolicyRegistry::intern_as(PolicyId id, const PolicySpec& spec,
+    PolicyGeneration generation) {
   if (!id.present()) {
     return Status(StatusCode::invalid_identity, "policy identity is absent");
   }
   if (const VoidResult valid = spec.validate(); !valid) return valid.status();
   allocator_.observe(id);
+  if (!generation.present()) generation = PolicyGeneration::initial();
+  // A generation never moves backwards: the newest one that was observed stays.
+  if (const auto known = entries_.find(id.value());
+      known != entries_.end() && known->second.identity.generation > generation) {
+    return Ref<PolicyId>{id, known->second.identity.generation};
+  }
   Entry entry;
   entry.identity.id = id;
-  entry.identity.generation = PolicyGeneration::initial();
+  entry.identity.generation = generation;
   entry.identity.digest = spec.canonical_digest();
   entry.identity.spec = spec;
   entries_[id.value()] = std::move(entry);
-  return Ref<PolicyId>{id, PolicyGeneration::initial()};
+  return Ref<PolicyId>{id, generation};
 }
 
 Result<Ref<PolicyId>> PolicyRegistry::revise(PolicyId id, const PolicySpec& spec) {

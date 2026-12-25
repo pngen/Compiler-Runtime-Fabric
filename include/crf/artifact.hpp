@@ -111,6 +111,8 @@ class CRF_API ArtifactRegistry {
                                                  CompilerPhaseGeneration generation,
                                                  std::string detail);
 
+  /// Drop an artifact whose session is no longer held.
+  void erase(IntermediateArtifactId id);
   CRF_NODISCARD std::vector<IntermediateArtifact> list() const;
   CRF_NODISCARD std::size_t size() const noexcept { return entries_.size(); }
 

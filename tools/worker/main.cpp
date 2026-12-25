@@ -5,9 +5,11 @@
 // compiler locally, and reports evidence back. Killing a worker can therefore
 // never leave authoritative compilation state behind.
 
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <system_error>
 
 #include "crf/version.hpp"
 #include "ipc/service.hpp"
@@ -25,6 +27,14 @@ void print_usage() {
       "  --name NAME           worker name (default crf-worker)\n"
       "  --max-requests N      exit after N orders (0 = unlimited)\n"
       "  --help                show this message\n");
+}
+
+/// Read a whole decimal number. Anything else, a sign, a suffix or a value above
+/// the limit, is no number.
+CRF_NODISCARD bool parse_number(const std::string& text, std::uint64_t limit, std::uint64_t& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, out);
+  return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end && out <= limit;
 }
 
 }  // namespace
@@ -46,13 +56,13 @@ int main(int argc, char** argv) {
     if (argument == "--coordinator") {
       const std::string endpoint = value();
       const std::size_t colon = endpoint.rfind(':');
-      if (colon == std::string::npos) {
+      std::uint64_t port = 0;
+      if (colon == std::string::npos || !parse_number(endpoint.substr(colon + 1), 65535, port)) {
         std::fprintf(stderr, "crf_worker: --coordinator expects HOST:PORT\n");
         return 2;
       }
       options.coordinator_host = endpoint.substr(0, colon);
-      options.coordinator_port =
-          static_cast<std::uint16_t>(std::stoi(endpoint.substr(colon + 1)));
+      options.coordinator_port = static_cast<std::uint16_t>(port);
       have_coordinator = true;
       continue;
     }
@@ -66,7 +76,12 @@ int main(int argc, char** argv) {
       continue;
     }
     if (argument == "--max-requests") {
-      options.max_requests = static_cast<std::size_t>(std::stoul(value()));
+      std::uint64_t limit = 0;
+      if (!parse_number(value(), 0xFFFFFFFFull, limit)) {
+        std::fprintf(stderr, "crf_worker: --max-requests expects a number\n");
+        return 2;
+      }
+      options.max_requests = static_cast<std::size_t>(limit);
       continue;
     }
     std::fprintf(stderr, "crf_worker: unrecognised argument '%s'\n", argument.c_str());
@@ -74,7 +89,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  if (!have_coordinator || !have_workspace) {
+  if (!have_coordinator || !have_workspace || options.workspace_root.empty()) {
     std::fprintf(stderr, "crf_worker: --coordinator and --workspace-root are required\n");
     return 2;
   }

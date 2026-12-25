@@ -22,6 +22,8 @@
 #if defined(_WIN32)
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <windows.h>
+#  include <tlhelp32.h>
 #endif
 
 namespace {
@@ -153,6 +155,66 @@ CRF_NODISCARD bool wait_for_phase_running(ControlClient& client, CompilerSession
   return false;
 }
 
+#ifdef _WIN32
+/// The compiler a worker has started, held still. Whether a compilation lasts
+/// longer than the test needs to act depends on the load of the machine; one that
+/// is suspended is in flight for certain.
+class HeldCompiler {
+ public:
+  /// Waits for the compiler of the worker, as long as the phase is under way.
+  HeldCompiler(std::uint32_t worker, const std::atomic<bool>& phase_ended) {
+    while (process_ == nullptr && !phase_ended.load()) {
+      process_ = find(worker);
+      if (process_ == nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (process_ != nullptr) held_ = call("NtSuspendProcess");
+  }
+  ~HeldCompiler() {
+    release();
+    if (process_ != nullptr) CloseHandle(process_);
+  }
+  HeldCompiler(const HeldCompiler&) = delete;
+  HeldCompiler& operator=(const HeldCompiler&) = delete;
+
+  /// True when the compiler was still running once it had been suspended.
+  CRF_NODISCARD bool held() const {
+    return held_ && WaitForSingleObject(process_, 0) == WAIT_TIMEOUT;
+  }
+  void release() {
+    if (held_) (void)call("NtResumeProcess");
+    held_ = false;
+  }
+
+ private:
+  static HANDLE find(std::uint32_t worker) {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+    HANDLE found = nullptr;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more != FALSE && found == nullptr;
+         more = Process32NextW(snapshot, &entry)) {
+      if (entry.th32ParentProcessID == worker && _wcsicmp(entry.szExeFile, L"cl.exe") == 0) {
+        found = OpenProcess(PROCESS_SUSPEND_RESUME | SYNCHRONIZE, FALSE, entry.th32ProcessID);
+      }
+    }
+    CloseHandle(snapshot);
+    return found;
+  }
+  CRF_NODISCARD bool call(const char* name) const {
+    using Operation = LONG(NTAPI*)(HANDLE);
+    const HMODULE module = GetModuleHandleW(L"ntdll.dll");
+    if (module == nullptr) return false;
+    const auto operation =
+        reinterpret_cast<Operation>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    return operation != nullptr && operation(process_) >= 0;
+  }
+
+  HANDLE process_ = nullptr;
+  bool held_ = false;
+};
+#endif
+
 CRF_NODISCARD std::string hello_source() {
   return "#include <cstdio>\n"
          "int main() { std::printf(\"CRF-SMOKE-OK\\n\"); return 0; }\n";
@@ -223,16 +285,6 @@ CRF_NODISCARD bool wait_for_coordinator(std::uint16_t port, int attempts) {
       probe.value()->close();
       return true;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  return false;
-}
-
-/// Wait until the coordinator has adopted a compiler worker.
-CRF_NODISCARD bool wait_for_worker(ControlClient& observer, CoordinatorService& service, int attempts) {
-  (void)observer;
-  for (int i = 0; i < attempts; ++i) {
-    if (service.worker_connected()) return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   return false;
@@ -431,9 +483,9 @@ CRF_TEST(multiprocess_full_lifecycle_proof) {
   const std::vector<CompilerPhaseId> staged_order = staged_session.value().plan.topological_order();
   CRF_REQUIRE(staged_order.size() >= 2);
   CRF_EXPECT(!staged_session.value().all_mandatory_committed());
-  const auto start_phase = [&driving](CompilerSessionId session, CompilerPhaseId phase) {
+  const auto start_phase = [&driving](CompilerSessionId owner, CompilerPhaseId phase) {
     FieldWriter writer;
-    writer.u64(1, session.value());
+    writer.u64(1, owner.value());
     writer.u64(2, phase.value());
     return call(driving, MessageType::start_phase, writer.take());
   };
@@ -442,11 +494,15 @@ CRF_TEST(multiprocess_full_lifecycle_proof) {
   CRF_PHASE("KILL_WORKER_DURING_PHASE");
   std::atomic<bool> dispatched{false};
   Result<Message> in_flight = Status(StatusCode::internal_error, "not run");
+  std::atomic<bool> phase_ended{false};
   std::thread phase_thread([&]() {
     dispatched.store(true);
     in_flight = start_phase(staged_id, staged_order[1]);
+    phase_ended.store(true);
   });
   while (!dispatched.load()) std::this_thread::yield();
+  const HeldCompiler compiler(deployment.worker.handle->os_process_id(), phase_ended);
+  CRF_EXPECT(compiler.held());
   const bool observed_running = wait_for_phase_running(observer, staged_id, staged_order[1], 600);
   CRF_EXPECT(observed_running);
   deployment.worker.kill("the test killed the compiler worker mid-phase");
@@ -522,11 +578,15 @@ CRF_TEST(multiprocess_full_lifecycle_proof) {
 
     std::atomic<bool> live_dispatched{false};
     Result<Message> live_in_flight = Status(StatusCode::internal_error, "not run");
+    std::atomic<bool> live_ended{false};
     std::thread live_thread([&]() {
       live_dispatched.store(true);
       live_in_flight = start_phase(live_id, live_order[1]);
+      live_ended.store(true);
     });
     while (!live_dispatched.load()) std::this_thread::yield();
+    HeldCompiler live_compiler(deployment.worker.handle->os_process_id(), live_ended);
+    CRF_EXPECT(live_compiler.held());
     const bool live_running = wait_for_phase_running(observer, live_id, live_order[1], 600);
     CRF_EXPECT(live_running);
     // Retire the toolchain generation while the compiler is running.
@@ -538,8 +598,9 @@ CRF_TEST(multiprocess_full_lifecycle_proof) {
     // wait for the phase to finish before it was even sent.
     const Result<Message> invalidated =
         call(observer, MessageType::invalidate_toolchain, invalidate.take());
-    CRF_REQUIRE_OK(invalidated);
+    live_compiler.release();
     live_thread.join();
+    CRF_REQUIRE_OK(invalidated);
 
     const Result<CompilerSession> live_after = query_session(driving, live_id);
     CRF_REQUIRE_OK(live_after);

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -12,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace crf {
 namespace {
@@ -30,7 +32,8 @@ struct AuthorityBundle {
 CRF_NODISCARD std::string encode_session_bundle(const CompilerSession& session,
                                                 const ArtifactRegistry& artifacts,
                                                 const DiagnosticStore& diagnostics,
-                                                const AuthorityBundle& authority) {
+                                                const AuthorityBundle& authority,
+                                                std::size_t record_ceiling) {
   CanonicalWriter writer;
   writer.text(encode_session(session));
 
@@ -76,7 +79,29 @@ CRF_NODISCARD std::string encode_session_bundle(const CompilerSession& session,
   std::sort(sets.begin(), sets.end(),
             [](const DiagnosticSet* a, const DiagnosticSet* b) { return a->id < b->id; });
   writer.u64(sets.size());
-  for (const DiagnosticSet* set : sets) writer.text(encode_diagnostic_set(*set));
+  std::vector<std::string> encoded_sets;
+  encoded_sets.reserve(sets.size());
+  std::size_t diagnostic_bytes = 0;
+  for (const DiagnosticSet* set : sets) {
+    encoded_sets.push_back(encode_diagnostic_set(*set));
+    diagnostic_bytes += encoded_sets.back().size();
+  }
+  // Every transition writes the whole session, and a record has a ceiling. Noisy
+  // compilers would push the record above it and refuse every later transition,
+  // so diagnostics keep to half of it. A shortened set says that it is truncated.
+  if (diagnostic_bytes > record_ceiling / 2) {
+    const std::size_t budget = record_ceiling / 2 / sets.size();
+    for (std::size_t i = 0; i < sets.size(); ++i) {
+      if (encoded_sets[i].size() <= budget) continue;
+      DiagnosticSet reduced = *sets[i];
+      reduced.truncated = true;
+      while (encoded_sets[i].size() > budget && !reduced.entries.empty()) {
+        reduced.entries.resize(reduced.entries.size() / 2);
+        encoded_sets[i] = encode_diagnostic_set(reduced);
+      }
+    }
+  }
+  for (const std::string& encoded : encoded_sets) writer.text(encoded);
 
   // Provenance is what makes an authoritative artifact explainable after the
   // process that produced it has exited, so the records an artifact cites are
@@ -198,6 +223,54 @@ CRF_NODISCARD Digest output_set_digest(const std::vector<OutputDescriptor>& outp
   for (const std::string& entry : entries) writer.text(entry);
   return Digest::of(writer.bytes());
 }
+
+/// Digest of the contents of an output set. It names neither artifacts nor
+/// paths, so a repeated report compares equal to the one that was recorded.
+CRF_NODISCARD Digest content_set_digest(std::vector<std::string> contents) {
+  std::sort(contents.begin(), contents.end());
+  CanonicalWriter writer;
+  writer.u64(contents.size());
+  for (const std::string& entry : contents) writer.text(entry);
+  return Digest::of(writer.bytes());
+}
+
+/// Everything an adapter reads while it validates outputs. Validation reads files
+/// and runs without the runtime lock, while other phases go on registering
+/// artifacts and refreshing toolchains, so it works on copies.
+struct PinnedRequest {
+  PhaseExecutionRequest request;
+  ToolchainIdentity toolchain;
+  TargetIdentity target;
+  EnvironmentSpec environment;
+  PolicySpec policy;
+  std::vector<SourceUnit> sources;
+  ArtifactRegistry artifacts;
+
+  void pin(const PhaseExecutionRequest& live,
+           const std::vector<Ref<IntermediateArtifactId>>& outputs) {
+    request = live;
+    toolchain = *live.toolchain;
+    target = *live.target;
+    environment = *live.environment;
+    policy = *live.policy;
+    for (const SourceUnit* unit : live.sources) sources.push_back(*unit);
+    for (const std::vector<Ref<IntermediateArtifactId>>* references :
+         {&live.resolved_inputs, &outputs}) {
+      for (const Ref<IntermediateArtifactId>& reference : *references) {
+        if (const IntermediateArtifact* artifact = live.artifacts->find(reference.id)) {
+          (void)artifacts.register_artifact_as(artifact->id, *artifact);
+        }
+      }
+    }
+    request.toolchain = &toolchain;
+    request.target = &target;
+    request.environment = &environment;
+    request.policy = &policy;
+    request.sources.clear();
+    for (const SourceUnit& unit : sources) request.sources.push_back(&unit);
+    request.artifacts = &artifacts;
+  }
+};
 
 CRF_NODISCARD PhaseAuthority authority_from_session(const CompilerSession& session,
                                                     const PhaseRecord& phase) {
@@ -405,7 +478,18 @@ struct Reservation {
 // ---------------------------------------------------------------------------
 struct Runtime::Impl {
   explicit Impl(RuntimeOptions value)
-      : options(std::move(value)), workspaces(options.workspace) {}
+      : options(std::move(value)), processes(options.process), workspaces(options.workspace) {
+    // Session and phase identities start at one in every runtime, so the scratch
+    // directory carries the process and the runtime as well.
+    static std::atomic<std::uint64_t> instances{0};
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+      scratch_root = base / "compiler-runtime-fabric" /
+                     (std::to_string(wall_nanos()) + "-" + std::to_string(instances.fetch_add(1)) +
+                      "-" + std::to_string(std::hash<std::string>{}(options.state_directory.string())));
+    }
+  }
 
   RuntimeOptions options;
   std::uint64_t epoch = 0;
@@ -450,6 +534,14 @@ struct Runtime::Impl {
   std::atomic<std::uint64_t> commit_total{0};
   std::atomic<std::uint64_t> stale_commit_total{0};
   std::size_t persisted_defects = 0;
+  /// Scratch directories of this runtime for children that cannot work below a
+  /// workspace whose path contains a space.
+  std::filesystem::path scratch_root;
+  /// Sessions that a run_session call is driving at this moment.
+  std::unordered_set<std::uint64_t> driven;
+  /// False until every durable session is loaded: a rotation writes the sessions
+  /// that are held in memory.
+  bool rotation_allowed = true;
 
   CRF_NODISCARD CompilerSession* find(CompilerSessionId id) {
     const auto found = sessions.find(id.value());
@@ -520,8 +612,7 @@ struct Runtime::Impl {
     return observation;
   }
 
-  CRF_NODISCARD VoidResult persist(const CompilerSession& session) {
-    if (persistence == nullptr) return VoidResult{};
+  CRF_NODISCARD std::string encode_bundle(const CompilerSession& session) const {
     AuthorityBundle authority;
     authority.toolchains = &toolchains;
     authority.targets = &targets;
@@ -529,11 +620,204 @@ struct Runtime::Impl {
     authority.policies = &policies;
     authority.sources = &sources;
     authority.provenance = &provenance;
-    const std::string payload = encode_session_bundle(session, artifacts, diagnostics, authority);
-    const Result<std::uint64_t> appended =
+    return encode_session_bundle(session, artifacts, diagnostics, authority,
+                                 persistence->options().max_record_bytes);
+  }
+
+  /// Start a fresh journal that holds the current state of every session.
+  CRF_NODISCARD VoidResult rotate_journal() {
+    std::vector<const CompilerSession*> ordered;
+    ordered.reserve(sessions.size());
+    for (const auto& [key, entry] : sessions) {
+      (void)key;
+      ordered.push_back(&entry);
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const CompilerSession* a, const CompilerSession* b) { return a->id < b->id; });
+    std::vector<std::pair<RecordKind, std::string>> records;
+    records.reserve(ordered.size());
+    for (const CompilerSession* entry : ordered) {
+      records.emplace_back(RecordKind::session_state_changed, encode_bundle(*entry));
+    }
+    return persistence->rotate(epoch, records);
+  }
+
+  CRF_NODISCARD VoidResult persist(const CompilerSession& session) {
+    if (persistence == nullptr) return VoidResult{};
+    const std::string payload = encode_bundle(session);
+    Result<std::uint64_t> appended =
         persistence->append(RecordKind::session_state_changed, payload);
+    if (!appended && appended.code() == StatusCode::persistence_bounds_exceeded &&
+        rotation_allowed && payload.size() <= persistence->options().max_record_bytes) {
+      // The journal is full of superseded states. Without a rotation no session
+      // could ever change again.
+      const VoidResult rotated = rotate_journal();
+      if (!rotated) return rotated.status();
+      appended = persistence->append(RecordKind::session_state_changed, payload);
+    }
     if (!appended) return appended.status();
     return VoidResult{};
+  }
+
+  /// Make a toolchain generation durable through the sessions that are bound to
+  /// it, so that a restart does not bring a retired generation back.
+  CRF_NODISCARD VoidResult persist_bound_to(ToolchainId id) {
+    for (const auto& [key, session] : sessions) {
+      (void)key;
+      if (session.toolchain.id != id || session.state == SessionState::retired) continue;
+      const VoidResult persisted = persist(session);
+      if (!persisted) return persisted.status();
+    }
+    return VoidResult{};
+  }
+
+  /// Keep every identity that a durable session cites from being assigned again.
+  void observe_identities(const CompilerSession& session) {
+    session_ids.observe(session.id);
+    attempt_ids.observe(session.attempt);
+    recovery_ids.observe(session.recovery);
+    final_ids.observe(session.candidate.id);
+    for (const EvidenceId id : session.candidate.validation_evidence) evidence_log.observe_id(id);
+    for (const PhaseNode& node : session.plan.nodes()) phase_ids.observe(node.id);
+    for (const auto& [key, phase] : session.phases) {
+      (void)key;
+      phase_ids.observe(phase.id);
+      commit_ids.observe(phase.commit);
+      invocation_ids.observe(phase.active_invocation.id);
+      leases.observe(phase.lease.id);
+      for (const PhaseAttempt& attempt : phase.attempts) {
+        attempt_ids.observe(attempt.id);
+        invocation_ids.observe(attempt.invocation.id);
+      }
+    }
+  }
+
+  /// A process identity belongs to the supervisor that assigned it. In another
+  /// runtime the same number names a stranger's process.
+  static void forget_processes(CompilerSession& session) {
+    for (auto& [key, phase] : session.phases) {
+      (void)key;
+      phase.active_process = ProcessId{};
+      phase.active_process_generation = ProcessGeneration{};
+    }
+  }
+
+  /// A cancelled session is as final as a committed or a retired one.
+  CRF_NODISCARD static bool needs_recovery(SessionState state) noexcept {
+    return state != SessionState::committed && state != SessionState::retired &&
+           state != SessionState::cancelled;
+  }
+
+  /// Conclude the current attempt of a phase without a commit.
+  void fail_attempt(CompilerSession& session, PhaseRecord& phase, FailureClass failure,
+                    StatusCode status, const std::string& detail) {
+    phase.failure = failure;
+    phase.last_status = status;
+    phase.last_detail = detail;
+    if (!phase.attempts.empty()) {
+      phase.attempts.back().terminal_state = PhaseState::failed;
+      phase.attempts.back().failure = failure;
+      phase.attempts.back().status = status;
+    }
+    record_transition(phase, PhaseState::failed, detail);
+    (void)artifacts.revoke_phase_outputs(phase.id, phase.generation, detail);
+    (void)leases.revoke(phase.lease.id, detail);
+    session.updated_at_nanos = monotonic_nanos();
+  }
+
+  /// Retire the current generation of a phase and begin a new one that may be
+  /// executed. The attempts stay on record; nothing of the old generation can
+  /// commit.
+  void begin_new_generation(PhaseRecord& phase, const std::string& reason) {
+    (void)artifacts.revoke_phase_outputs(phase.id, phase.generation, reason);
+    (void)leases.revoke(phase.lease.id, reason);
+    phase.generation = phase.generation.next();
+    phase.state = PhaseState::pending;
+    phase.history.clear();
+    phase.lease = Ref<LeaseId>{};
+    phase.active_invocation = Ref<InvocationId>{};
+    phase.active_process = ProcessId{};
+    phase.active_process_generation = ProcessGeneration{};
+    phase.inputs.clear();
+    phase.outputs.clear();
+    phase.diagnostics = Ref<DiagnosticSetId>{};
+    phase.commit = CommitId{};
+    phase.committed_output_digest = Digest{};
+    phase.committed_at_nanos = 0;
+    phase.failure = FailureClass::none;
+    phase.last_status = StatusCode::ok;
+    phase.last_detail.clear();
+  }
+
+  /// Cancel one phase that has not committed. Returns the invocation whose
+  /// process has to be stopped, if there is one.
+  CRF_NODISCARD Ref<InvocationId> cancel_phase_record(PhaseRecord& phase, const std::string& reason) {
+    const Ref<InvocationId> running =
+        phase_state_may_hold_process(phase.state) ? phase.active_invocation : Ref<InvocationId>{};
+    (void)leases.revoke(phase.lease.id, reason);
+    (void)artifacts.revoke_phase_outputs(phase.id, phase.generation, reason);
+    if (phase_state_retains_commit_authority(phase.state)) {
+      if (!phase.attempts.empty() && phase.state != PhaseState::pending) {
+        phase.attempts.back().terminal_state = PhaseState::cancelled;
+        phase.attempts.back().failure = FailureClass::external_cancellation;
+      }
+      phase.failure = FailureClass::external_cancellation;
+      phase.last_status = StatusCode::cancelled;
+      phase.last_detail = reason;
+      record_transition(phase, PhaseState::cancelled, reason);
+    }
+    phase.active_invocation = Ref<InvocationId>{};
+    return running;
+  }
+
+  /// Stop the processes of withdrawn invocations. Called without the lock: a
+  /// remote worker has to answer.
+  void stop_invocations(const std::vector<Ref<InvocationId>>& invocations,
+                        const std::string& reason) {
+    std::shared_ptr<PhaseExecutor> current;
+    {
+      const std::lock_guard<std::recursive_mutex> guard(mutex);
+      current = executor;
+    }
+    if (current == nullptr) return;
+    for (const Ref<InvocationId>& invocation : invocations) {
+      if (!invocation.present()) continue;
+      const VoidResult stopped = current->cancel(invocation, reason);
+      (void)stopped;
+    }
+  }
+
+  /// Drop retired sessions, oldest first, while the runtime is near a ceiling.
+  /// Everything they own goes with them; a session that is not retired stays.
+  void evict_retired_sessions() {
+    const auto crowded = [this]() {
+      return sessions.size() >= options.max_sessions ||
+             diagnostics.size() > DiagnosticStore::kMaxSets / 4 * 3 ||
+             artifacts.size() > ArtifactRegistry::kMaxArtifacts / 4 * 3 ||
+             sources.size() > SourceRegistry::kMaxSources / 4 * 3;
+    };
+    if (!crowded()) return;
+    std::vector<CompilerSessionId> retired;
+    for (const auto& [key, entry] : sessions) {
+      (void)key;
+      if (entry.state == SessionState::retired) retired.push_back(entry.id);
+    }
+    std::sort(retired.begin(), retired.end());
+    for (const CompilerSessionId id : retired) {
+      if (!crowded()) break;
+      if (driven.count(id.value()) != 0) continue;
+      const CompilerSession& session = sessions.at(id.value());
+      for (const Ref<IntermediateArtifactId>& reference : session.intermediates) {
+        artifacts.erase(reference.id);
+      }
+      for (const Ref<SourceId>& reference : session.sources) sources.erase(reference.id);
+      const std::vector<DiagnosticSet> sets = diagnostics.list();
+      for (const DiagnosticSet& set : sets) {
+        if (session.find_phase(set.phase.id) != nullptr) diagnostics.erase(set.id);
+      }
+      cancel_flags.erase(id.value());
+      sessions.erase(id.value());
+    }
   }
 
   void append_transition(PhaseRecord& phase, PhaseState next, std::string reason) {
@@ -574,7 +858,7 @@ struct Runtime::Impl {
   }
 
   CRF_NODISCARD Result<std::vector<Ref<IntermediateArtifactId>>> resolve_inputs(
-      const CompilerSession& session, const PhaseRecord& phase) const {
+      const CompilerSession& session, const PhaseRecord& phase) {
     const PhaseNode* node = session.plan.find(phase.id);
     if (node == nullptr) {
       return Status(StatusCode::not_found, "phase is not part of the session plan");
@@ -596,6 +880,16 @@ struct Runtime::Impl {
             !artifact_state_is_consumable(artifact->state)) {
           return Status(StatusCode::fan_in_inconsistent,
                         "producer output is not authoritative: " + output.id.to_string());
+        }
+        // The file is what the compiler reads. One that changed since it was
+        // committed loses its authority here instead of being consumed.
+        const Result<ArtifactState> observed = artifacts.revalidate(output.id);
+        if (!observed) return observed.status();
+        if (observed.value() != ArtifactState::valid) {
+          return Status(StatusCode::fan_in_inconsistent,
+                        "producer output no longer matches its recorded digest: " +
+                            output.id.to_string() + " is " +
+                            std::string(to_string(observed.value())));
         }
         inputs.push_back(Ref<IntermediateArtifactId>{artifact->id, artifact->generation});
       }
@@ -672,6 +966,19 @@ struct Runtime::Impl {
       return Status(StatusCode::illegal_transition,
                     "a failed phase may only be restarted through an explicit retry");
     }
+    if (is_retry) {
+      // Decided together with the reservation: another retry may have used up
+      // what was left since the caller asked.
+      const PolicyIdentity* policy = policies.find(session->policy.id);
+      const RetryDecision decision =
+          evaluate_retry(*phase, policy != nullptr ? policy->spec : PolicySpec{},
+                         session->session_retries_used);
+      if (!decision.legal) {
+        return Status(decision.refusal == StatusCode::ok ? StatusCode::retry_not_permitted
+                                                         : decision.refusal,
+                      decision.reason);
+      }
+    }
     const std::vector<CompilerPhaseId> committed = session->committed_phases();
     if (!session->plan.is_ready(phase_id, committed)) {
       return Status(StatusCode::phase_not_ready,
@@ -728,6 +1035,9 @@ struct Runtime::Impl {
     if (!lease) return lease.status();
     reservation.lease = lease.value();
 
+    const CompilerSession before = *session;
+    if (is_retry) session->session_retries_used += 1;
+
     // Bind the phase record to the authority it was reserved under, so that a
     // later audit can prove the binding rather than reconstruct it.
     phase->session_generation = session->generation;
@@ -769,7 +1079,15 @@ struct Runtime::Impl {
 
     reservation.authority = authority_from_session(*session, *phase);
     const VoidResult persisted = persist(*session);
-    if (!persisted) return persisted.status();
+    if (!persisted) {
+      // Nobody will execute this reservation. Left in place it would keep the
+      // phase in flight for ever.
+      *session = before;
+      (void)leases.revoke(reservation.lease.id, "the reservation could not be recorded");
+      const VoidResult removed = workspaces.cleanup(reservation.workspace);
+      (void)removed;
+      return persisted.status();
+    }
     return reservation;
   }
 
@@ -792,8 +1110,13 @@ struct Runtime::Impl {
     request.policy = policy != nullptr ? &policy->spec : nullptr;
     request.artifacts = &artifacts;
     for (const Ref<SourceId>& reference : session.sources) {
+      // An adapter addresses translation units by position.
       const SourceUnit* unit = sources.find(reference.id);
-      if (unit != nullptr) request.sources.push_back(unit);
+      if (unit == nullptr) {
+        return Status(StatusCode::integrity_unproven,
+                      "a source of this session is not registered: " + reference.id.to_string());
+      }
+      request.sources.push_back(unit);
     }
     request.resolved_inputs = phase.inputs;
     request.workspace = &reservation.workspace;
@@ -820,9 +1143,12 @@ struct Runtime::Impl {
   CRF_NODISCARD PhaseRunReport phase_status_report(CompilerSessionId session,
                                                    CompilerPhaseId phase);
   CRF_NODISCARD Result<CompileOutcome> run_session_impl(CompilerSessionId session);
+  CRF_NODISCARD Result<CompileOutcome> drive_session(CompilerSessionId session);
   CRF_NODISCARD Result<RecoveryPlan> plan_recovery_impl(CompilerSessionId session) const;
   CRF_NODISCARD Result<Ref<CompilerSessionId>> create_session_impl(const CompileRequest& request);
-  CRF_NODISCARD VoidResult fence_all_in_flight(CompilerSession& session, std::string_view reason);
+  CRF_NODISCARD VoidResult fence_all_in_flight(
+      CompilerSession& session, std::string_view reason,
+      std::vector<Ref<InvocationId>>* withdrawn = nullptr);
   CRF_NODISCARD Result<Ref<SourceId>> sources_add_inline(const std::string& name,
                                                         const std::string& contents);
   /// Write an inline source into a runtime-owned staging directory and admit it
@@ -880,21 +1206,26 @@ Result<bool> Runtime::Impl::reproducibility_verify(Reservation& reservation,
   }
   // A genuine second execution, in its own generation-bound workspace, under the
   // same authoritative inputs. The runtime never rewrites output after the fact.
-  const Result<Workspace> repro = workspaces.create(reservation.session, CompilerSessionGeneration{},
-                                                    reservation.phase, reservation.phase_generation,
-                                                    "repro");
+  const Result<Workspace> repro =
+      workspaces.create(reservation.session, reservation.workspace.session_generation,
+                        reservation.phase, reservation.phase_generation, "repro");
   if (!repro) return repro.status();
   Workspace workspace = repro.value();
   workspace.valid = true;
 
   InvocationSpec spec;
   ProcessSpec process;
+  std::shared_ptr<PhaseExecutor> current_executor;
   {
     const std::lock_guard<std::recursive_mutex> guard(mutex);
     CompilerSession* session = find(session_id);
     if (session == nullptr) return Status(StatusCode::not_found, "session disappeared");
     PhaseRecord* phase = session->find_phase(reservation.phase);
     if (phase == nullptr) return Status(StatusCode::not_found, "phase disappeared");
+    if (phase->generation != reservation.phase_generation ||
+        !(phase->active_invocation == reservation.invocation)) {
+      return Status(StatusCode::stale_invocation, "phase invocation is no longer the current one");
+    }
     const Result<PhaseExecutionRequest> request = build_request(*session, *phase, reservation);
     if (!request) return request.status();
     PhaseExecutionRequest repro_request = request.value();
@@ -947,15 +1278,20 @@ Result<bool> Runtime::Impl::reproducibility_verify(Reservation& reservation,
     Result<ProcessSpec> built_process = spec.to_process_spec();
     if (!built_process) return built_process.status();
     process = built_process.value();
+    process.timeout_millis = reservation.process_spec.timeout_millis;
+    process.max_capture_bytes = reservation.process_spec.max_capture_bytes;
+    current_executor = executor;
   }
 
-  const std::shared_ptr<PhaseExecutor> current_executor = executor;
   if (current_executor == nullptr) return Status(StatusCode::internal_error, "no executor configured");
   const Result<ExecutionReport> second =
       current_executor->execute(spec, process, workspace, "reproducibility-verify");
-  evidence_log.record(EvidenceClass::real, "reproducibility-second-run",
-                      second ? "second execution completed" : second.status().message(),
-                      second ? second.value().evidence_digest() : Digest{});
+  {
+    const std::lock_guard<std::recursive_mutex> guard(mutex);
+    evidence_log.record(EvidenceClass::real, "reproducibility-second-run",
+                        second ? "second execution completed" : second.status().message(),
+                        second ? second.value().evidence_digest() : Digest{});
+  }
   if (!second) return second.status();
   if (!second.value().executed || !second.value().process.exited_zero()) {
     return Status(StatusCode::unknown_outcome,
@@ -981,7 +1317,14 @@ Result<PhaseRunReport> Runtime::Impl::run_phase_impl(CompilerSessionId session_i
   }
   Reservation& reservation = reserved.value();
 
-  Result<ExecutionReport> executed = execute_reserved(reservation);
+  Result<ExecutionReport> executed = Status(StatusCode::internal_error, "phase did not run");
+  try {
+    executed = execute_reserved(reservation);
+  } catch (const std::exception& error) {
+    // The phase is reserved. An exception must conclude the attempt, not leave it
+    // in flight for ever.
+    executed = Status(StatusCode::internal_error, error.what());
+  }
   ExecutionReport execution;
   if (executed) {
     execution = executed.value();
@@ -1055,12 +1398,16 @@ Result<PhaseRunReport> Runtime::Impl::run_phase_impl(CompilerSessionId session_i
           const std::lock_guard<std::recursive_mutex> guard(mutex);
           CompilerSession* session = find(session_id);
           PhaseRecord* phase = session != nullptr ? session->find_phase(phase_id) : nullptr;
-          if (session != nullptr && phase != nullptr) {
-            phase->failure = FailureClass::output_invalid;
-            phase->last_status = code;
-            phase->last_detail = detail;
-            record_transition(*phase, PhaseState::failed, detail);
-            (void)artifacts.revoke_phase_outputs(phase->id, phase->generation, detail);
+          // The second run took time: a cancellation, a fence or a retry in the
+          // meantime owns the phase now.
+          if (phase == nullptr || phase->generation != reservation.phase_generation ||
+              !(phase->active_invocation == reservation.invocation) ||
+              phase->state != PhaseState::validating) {
+            return Status(StatusCode::stale_invocation,
+                          "invocation is no longer current for this phase generation");
+          }
+          {
+            fail_attempt(*session, *phase, FailureClass::output_invalid, code, detail);
             session->generation = session->generation.next();
             const VoidResult persisted = persist(*session);
             if (!persisted) return persisted.status();
@@ -1093,6 +1440,26 @@ Result<PhaseRunReport> Runtime::Impl::run_phase_impl(CompilerSessionId session_i
 }
 
 Result<CompileOutcome> Runtime::Impl::run_session_impl(CompilerSessionId session_id) {
+  {
+    // Two drivers of one session would take each other's running phases for
+    // refused ones and fail a session that is making progress.
+    const std::lock_guard<std::recursive_mutex> guard(mutex);
+    if (!driven.insert(session_id.value()).second) {
+      return Status(StatusCode::phase_already_running, "the session is already being driven");
+    }
+  }
+  struct Driver {
+    Impl* owner;
+    CompilerSessionId session;
+    ~Driver() {
+      const std::lock_guard<std::recursive_mutex> guard(owner->mutex);
+      owner->driven.erase(session.value());
+    }
+  } driver{this, session_id};
+  return drive_session(session_id);
+}
+
+Result<CompileOutcome> Runtime::Impl::drive_session(CompilerSessionId session_id) {
   CompileOutcome outcome;
   outcome.session = Ref<CompilerSessionId>{session_id, CompilerSessionGeneration{}};
   std::size_t parallel_limit = 1;
@@ -1155,6 +1522,14 @@ Result<CompileOutcome> Runtime::Impl::run_session_impl(CompilerSessionId session
       if (session == nullptr) {
         return Status(StatusCode::not_found, "session disappeared during execution");
       }
+      // A committed session has nothing left to run; its candidate is returned
+      // again. Every other state that admits no new authority is not revived.
+      if (session->state == SessionState::committed) break;
+      if (!session_state_admits_new_authority(session->state)) {
+        return Status(StatusCode::session_not_active,
+                      std::string("session state ") + std::string(to_string(session->state)) +
+                          " does not admit new authority");
+      }
       session->state = SessionState::active;
       const std::vector<CompilerPhaseId> committed = session->committed_phases();
       for (const CompilerPhaseId id : session->plan.topological_order()) {
@@ -1205,7 +1580,8 @@ Result<CompileOutcome> Runtime::Impl::run_session_impl(CompilerSessionId session
         outcome.detail = report.value().detail;
         const std::lock_guard<std::recursive_mutex> guard(mutex);
         CompilerSession* session = find(session_id);
-        if (session != nullptr && session->state == SessionState::active) {
+        if (session != nullptr && session->state == SessionState::active &&
+            outcome.status != StatusCode::phase_already_running) {
           session->state = SessionState::failed;
           session->failure_detail = outcome.detail;
           const VoidResult persisted = persist(*session);
@@ -1223,7 +1599,12 @@ Result<CompileOutcome> Runtime::Impl::run_session_impl(CompilerSessionId session
     for (std::size_t i = 0; i < batch; ++i) {
       const CompilerPhaseId phase = ready[i];
       workers.emplace_back([this, session_id, phase, &results, i]() {
-        results[i] = run_phase_impl(session_id, phase, false);
+        // An exception that leaves a thread ends the process.
+        try {
+          results[i] = run_phase_impl(session_id, phase, false);
+        } catch (const std::exception& error) {
+          results[i] = Status(StatusCode::internal_error, error.what());
+        }
       });
     }
     for (std::thread& worker : workers) {
@@ -1242,7 +1623,8 @@ Result<CompileOutcome> Runtime::Impl::run_session_impl(CompilerSessionId session
     if (stalled) {
       const std::lock_guard<std::recursive_mutex> guard(mutex);
       CompilerSession* session = find(session_id);
-      if (session != nullptr && session->state == SessionState::active) {
+      if (session != nullptr && session->state == SessionState::active &&
+          outcome.status != StatusCode::phase_already_running) {
         session->state = SessionState::failed;
         session->failure_detail = outcome.detail;
         const VoidResult persisted = persist(*session);
@@ -1304,12 +1686,16 @@ Result<RecoveryPlan> Runtime::Impl::plan_recovery_impl(CompilerSessionId session
   return plan;
 }
 
-VoidResult Runtime::Impl::fence_all_in_flight(CompilerSession& session, std::string_view reason) {
+VoidResult Runtime::Impl::fence_all_in_flight(CompilerSession& session, std::string_view reason,
+                                              std::vector<Ref<InvocationId>>* withdrawn) {
   for (const CompilerPhaseId id : session.plan.topological_order()) {
     PhaseRecord* phase = session.find_phase(id);
     if (phase == nullptr) continue;
     if (!phase_state_retains_commit_authority(phase->state)) continue;
     if (phase->state == PhaseState::pending || phase->state == PhaseState::ready) continue;
+    if (withdrawn != nullptr && phase_state_may_hold_process(phase->state)) {
+      withdrawn->push_back(phase->active_invocation);
+    }
     phase->failure = FailureClass::authority_invalidated;
     phase->last_status = StatusCode::stale_epoch;
     phase->last_detail = std::string(reason);
@@ -1335,6 +1721,9 @@ Result<Ref<CompilerSessionId>> Runtime::Impl::create_session_impl(const CompileR
   if (shutting_down.load()) {
     return Status(StatusCode::shutting_down, "runtime is shutting down");
   }
+  // Retired sessions make room: a ceiling that settled work fills up for good
+  // would end the service.
+  evict_retired_sessions();
   if (sessions.size() >= options.max_sessions) {
     return Status(StatusCode::capacity_exceeded, "session ceiling reached");
   }
@@ -1418,7 +1807,7 @@ Result<Ref<CompilerSessionId>> Runtime::Impl::create_session_impl(const CompileR
                               : sources.find(admitted_sources.front().id)->language;
   plan_request.translation_unit_count = admitted_sources.size();
   plan_request.want_link = true;
-  plan_request.want_smoke_test = request.run_smoke_test;
+  plan_request.want_smoke_test = request.run_smoke_test && request.policy.run_smoke_test;
   plan_request.policy = request.policy;
   const Result<PhasePlan> local_plan = adapter->build_plan(plan_request);
   if (!local_plan) return local_plan.status();
@@ -1463,6 +1852,14 @@ Result<Ref<CompilerSessionId>> Runtime::Impl::create_session_impl(const CompileR
   // Inline sources are materialised so that every admitted source has a real
   // file the compiler can read, staged under the runtime's own sources root and
   // removed with the session.
+  // Whatever was staged goes away again when the session is not created.
+  struct StagedSources {
+    Impl* owner;
+    CompilerSessionId session;
+    ~StagedSources() {
+      if (owner != nullptr) owner->remove_staged_sources(session);
+    }
+  } staged_sources{this, session.id};
   for (std::size_t i = 0; i < request.inline_sources.size(); ++i) {
     const auto& [name, contents] = request.inline_sources[i];
     const Result<std::filesystem::path> staged =
@@ -1470,6 +1867,7 @@ Result<Ref<CompilerSessionId>> Runtime::Impl::create_session_impl(const CompileR
     if (!staged) return staged.status();
     const std::size_t index = request.sources.size() + i;
     if (index >= admitted_sources.size()) break;
+    sources.erase(admitted_sources[index].id);
     const Result<Ref<SourceId>> replaced =
         sources.add(staged.value(), source_language_from_extension(staged.value().extension().string()),
                     "");
@@ -1501,10 +1899,10 @@ Result<Ref<CompilerSessionId>> Runtime::Impl::create_session_impl(const CompileR
   }
   session_ids.observe(session.id);
   const CompilerSessionId id = session.id;
-  (void)cancel_flag(id);
-
+  cancel_flags[id.value()] = std::make_shared<std::atomic<bool>>(false);
   const VoidResult persisted = persist(session);
   if (!persisted) return persisted.status();
+  staged_sources.owner = nullptr;
   sessions.emplace(id.value(), std::move(session));
   evidence_log.record(EvidenceClass::real, "session-created",
                       "session " + id.to_string() + " created for adapter " +
@@ -1524,8 +1922,12 @@ Result<std::filesystem::path> Runtime::Impl::stage_inline_source(CompilerSession
   for (char& c : leaf) {
     if (c == '\\' || c == '/' || c == ':' || c == '\0') c = '_';
   }
-  const std::filesystem::path directory = staged_sources_root() / session.to_string();
+  std::filesystem::path directory = staged_sources_root() / session.to_string();
   std::error_code ec;
+  // Two sources of one request may share a file name. Each keeps its own file.
+  for (std::size_t index = 1; std::filesystem::exists(directory / leaf, ec); ++index) {
+    directory = staged_sources_root() / session.to_string() / std::to_string(index);
+  }
   std::filesystem::create_directories(directory, ec);
   if (ec) {
     return Status(StatusCode::permission_denied,
@@ -1557,24 +1959,13 @@ Result<Ref<SourceId>> Runtime::Impl::sources_add_inline(const std::string& name,
 
 namespace {
 
-/// Remove the system-temporary scratch trees created for children whose
-/// workspace path contained a space.
-CRF_NODISCARD std::size_t remove_child_scratch() {
+/// Remove the system-temporary scratch trees this runtime created for children
+/// whose workspace path contained a space. Trees of other runtimes stay.
+void remove_child_scratch(const std::filesystem::path& root) {
+  if (root.empty()) return;
   std::error_code ec;
-  const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
-  if (ec) return 0;
-  const std::filesystem::path root = base / "compiler-runtime-fabric";
-  if (!std::filesystem::exists(root, ec) || ec) return 0;
-  std::size_t removed = 0;
-  for (const std::filesystem::directory_entry& entry :
-       std::filesystem::directory_iterator(root, ec)) {
-    if (ec) break;
-    std::error_code inner;
-    std::filesystem::remove_all(entry.path(), inner);
-    if (!inner) ++removed;
-  }
-  std::filesystem::remove(root, ec);
-  return removed;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::remove(root.parent_path(), ec);   // refused while others use it
 }
 
 /// Digest of an already-registered output set, used to compare a late
@@ -1626,6 +2017,7 @@ CRF_NODISCARD FailureClass classify_execution_failure(const ExecutionReport& rep
 
 Result<ExecutionReport> Runtime::Impl::execute_reserved(Reservation& reservation) {
   std::shared_ptr<const CompilerAdapter> adapter;
+  std::shared_ptr<PhaseExecutor> current_executor;
   {
     const std::lock_guard<std::recursive_mutex> guard(mutex);
     CompilerSession* session = find(reservation.session);
@@ -1658,12 +2050,10 @@ Result<ExecutionReport> Runtime::Impl::execute_reserved(Reservation& reservation
     std::filesystem::path child_temp = reservation.workspace.temp_directory();
     if (child_temp.string().find(' ') != std::string::npos) {
       std::error_code ec;
-      const std::filesystem::path system_temp = std::filesystem::temp_directory_path(ec);
-      if (!ec && system_temp.string().find(' ') == std::string::npos) {
+      if (!scratch_root.empty() && scratch_root.string().find(' ') == std::string::npos) {
         const std::filesystem::path scratch =
-            system_temp / "compiler-runtime-fabric" /
-            (session->id.to_string() + "-" + reservation.phase.to_string() + "-g" +
-             reservation.phase_generation.to_string());
+            scratch_root / (session->id.to_string() + "-" + reservation.phase.to_string() + "-g" +
+                            reservation.phase_generation.to_string());
         std::filesystem::create_directories(scratch, ec);
         if (!ec) child_temp = scratch;
       }
@@ -1776,9 +2166,9 @@ Result<ExecutionReport> Runtime::Impl::execute_reserved(Reservation& reservation
     session->updated_at_nanos = monotonic_nanos();
     const VoidResult persisted = persist(*session);
     if (!persisted) return persisted.status();
+    current_executor = executor;
   }
 
-  const std::shared_ptr<PhaseExecutor> current_executor = executor;
   if (current_executor == nullptr) {
     return Status(StatusCode::internal_error, "runtime has no executor configured");
   }
@@ -1796,7 +2186,9 @@ Result<ExecutionReport> Runtime::Impl::execute_reserved(Reservation& reservation
   if (report.value().process.id.present()) {
     const std::lock_guard<std::recursive_mutex> guard(mutex);
     if (CompilerSession* session = find(reservation.session)) {
-      if (PhaseRecord* phase = session->find_phase(reservation.phase)) {
+      PhaseRecord* phase = session->find_phase(reservation.phase);
+      if (phase != nullptr && phase->generation == reservation.phase_generation &&
+          phase->active_invocation == reservation.invocation) {
         phase->active_process = report.value().process.id;
         phase->active_process_generation = report.value().process.generation;
       }
@@ -1822,6 +2214,10 @@ VoidResult Runtime::Impl::record_execution(Reservation& reservation, const Execu
   if (!(phase->active_invocation == reservation.invocation)) {
     return Status(StatusCode::stale_invocation,
                   "invocation is no longer current for this phase generation");
+  }
+  if (!phase_state_may_hold_process(phase->state)) {
+    return Status(StatusCode::duplicate_completion,
+                  "a completion was already recorded for this invocation");
   }
 
   PhaseAttempt* attempt = nullptr;
@@ -1872,7 +2268,9 @@ VoidResult Runtime::Impl::record_execution(Reservation& reservation, const Execu
                                                         AdapterCapability::structured_diagnostics);
   const std::size_t entry_ceiling = [&]() {
     const PolicyIdentity* policy = policies.find(session->policy.id);
-    return policy != nullptr ? policy->spec.max_diagnostic_entries : DiagnosticSet::kMaxEntries;
+    return policy != nullptr
+               ? std::min(policy->spec.max_diagnostic_entries, DiagnosticSet::kMaxEntries)
+               : DiagnosticSet::kMaxEntries;
   }();
   if (set.entries.size() > entry_ceiling) {
     set.entries.resize(entry_ceiling);
@@ -1888,18 +2286,38 @@ VoidResult Runtime::Impl::record_execution(Reservation& reservation, const Execu
 
   const bool succeeded = report.executed && report.process.exited_zero();
   if (!succeeded) {
-    phase->failure = classify_execution_failure(report);
-    phase->last_status = report.status == StatusCode::ok ? StatusCode::process_exited_nonzero
-                                                         : report.status;
-    phase->last_detail = report.detail.empty() ? std::string("compiler execution did not succeed")
-                                               : report.detail;
-    attempt->terminal_state = PhaseState::failed;
-    attempt->failure = phase->failure;
-    record_transition(*phase, PhaseState::failed, phase->last_detail);
-    session->updated_at_nanos = monotonic_nanos();
+    fail_attempt(*session, *phase, classify_execution_failure(report),
+                 report.status == StatusCode::ok ? StatusCode::process_exited_nonzero
+                                                 : report.status,
+                 report.detail.empty() ? std::string("compiler execution did not succeed")
+                                       : report.detail);
     const VoidResult persisted = persist(*session);
     if (!persisted) return persisted.status();
     return VoidResult{};
+  }
+  // An executor reports evidence about the outputs it was ordered to produce. It
+  // does not choose them.
+  const std::vector<OutputBinding>& declared = reservation.invocation_spec.expected_outputs;
+  const auto find_declared = [&declared](const OutputDescriptor& output) -> const OutputBinding* {
+    for (const OutputBinding& binding : declared) {
+      if (binding.logical_name == output.logical_name &&
+          canonical_path_key(binding.path) == canonical_path_key(output.path)) {
+        return &binding;
+      }
+    }
+    return nullptr;
+  };
+  if (reservation.invocation_spec.id.present()) {
+    for (const OutputDescriptor& output : report.outputs) {
+      if (find_declared(output) != nullptr) continue;
+      fail_attempt(*session, *phase, FailureClass::output_invalid,
+                   StatusCode::output_validation_failed,
+                   "the executor reported an output the invocation did not declare: " +
+                       output.logical_name);
+      const VoidResult persisted = persist(*session);
+      if (!persisted) return persisted.status();
+      return VoidResult{};
+    }
   }
 
   record_transition(*phase, PhaseState::produced, "compiler process exited 0; output is not yet authoritative");
@@ -1908,6 +2326,9 @@ VoidResult Runtime::Impl::record_execution(Reservation& reservation, const Execu
   // Register the reported outputs as candidates. Registration never grants
   // authority; only a commit can.
   for (const OutputDescriptor& output : report.outputs) {
+    // An optional output that was not produced is no artifact.
+    const OutputBinding* binding = find_declared(output);
+    if (!output.exists && binding != nullptr && !binding->required) continue;
     IntermediateArtifact artifact;
     artifact.format = output.format;
     artifact.path = output.path;
@@ -1944,77 +2365,154 @@ VoidResult Runtime::Impl::record_execution(Reservation& reservation, const Execu
 
 Result<ValidationEvidence> Runtime::Impl::validate_phase_outputs(Reservation& reservation) {
   std::shared_ptr<const CompilerAdapter> adapter;
-  PhaseExecutionRequest request;
+  PinnedRequest pinned;
   ProcessOutcome outcome;
-  std::vector<OutputBinding> declared;
-  {
-    const std::lock_guard<std::recursive_mutex> guard(mutex);
-    CompilerSession* session = find(reservation.session);
+  OutputValidationRequest validation;
+  const auto current_phase = [this, &reservation](CompilerSession*& session) -> Result<PhaseRecord*> {
+    session = find(reservation.session);
     if (session == nullptr) return Status(StatusCode::not_found, "session disappeared");
     PhaseRecord* phase = session->find_phase(reservation.phase);
     if (phase == nullptr) return Status(StatusCode::not_found, "phase disappeared");
+    // Outputs may only be judged for the invocation that produced them.
+    if (phase->generation != reservation.phase_generation ||
+        !(phase->active_invocation == reservation.invocation)) {
+      return Status(StatusCode::stale_invocation,
+                    "invocation is no longer current for this phase generation");
+    }
+    if (phase->state != PhaseState::validating && phase->state != PhaseState::commit_ready) {
+      return Status(StatusCode::illegal_transition,
+                    std::string("phase is ") + std::string(to_string(phase->state)) +
+                        " and has no outputs to validate");
+    }
+    return phase;
+  };
+  {
+    const std::lock_guard<std::recursive_mutex> guard(mutex);
+    CompilerSession* session = nullptr;
+    const Result<PhaseRecord*> phase = current_phase(session);
+    if (!phase) return phase.status();
     adapter = adapter_registry.find_by_name(session->adapter_name);
     if (adapter == nullptr) {
       return Status(StatusCode::unsupported, "no adapter is registered for this session");
     }
-    const Result<PhaseExecutionRequest> built = build_request(*session, *phase, reservation);
+    const Result<PhaseExecutionRequest> built = build_request(*session, *phase.value(), reservation);
     if (!built) return built.status();
-    request = built.value();
-    declared = reservation.invocation_spec.expected_outputs;
-    const auto recorded = last_outcomes.find(phase->id.value());
+    validation.candidate_outputs = phase.value()->outputs;
+    pinned.pin(built.value(), validation.candidate_outputs);
+    const auto recorded = last_outcomes.find(phase.value()->id.value());
     if (recorded != last_outcomes.end()) outcome = recorded->second;
-    outcome.id = phase->active_process;
-    outcome.generation = phase->active_process_generation;
+    outcome.id = phase.value()->active_process;
+    outcome.generation = phase.value()->active_process_generation;
     outcome.invocation = reservation.invocation;
   }
-  OutputValidationRequest validation;
-  validation.context = &request;
+
+  validation.context = &pinned.request;
   validation.process = &outcome;
-  validation.artifacts = &artifacts;
-  validation.declared_outputs = declared;
-  for (const Ref<IntermediateArtifactId>& reference : request.resolved_inputs) {
-    (void)reference;
+  validation.artifacts = &pinned.artifacts;
+  validation.declared_outputs = reservation.invocation_spec.expected_outputs;
+
+  const std::uint64_t started = monotonic_nanos();
+  ValidationEvidence evidence;
+  const auto refuse = [&evidence](StatusCode code, ArtifactState state, std::string detail) {
+    evidence.accepted = false;
+    evidence.refusal = code;
+    evidence.state = state;
+    evidence.detail = std::move(detail);
+  };
+  try {
+    const Result<ValidationEvidence> judged = adapter->validate_outputs(validation);
+    if (judged) {
+      evidence = judged.value();
+    } else {
+      // Without a verdict the phase would stay in flight for ever.
+      refuse(judged.code(), ArtifactState::unknown, judged.status().message());
+    }
+  } catch (const std::exception& error) {
+    refuse(StatusCode::output_validation_failed, ArtifactState::unknown,
+           std::string("output validation did not complete: ") + error.what());
   }
-  {
-    const std::lock_guard<std::recursive_mutex> guard(mutex);
-    CompilerSession* session = find(reservation.session);
-    PhaseRecord* phase = session != nullptr ? session->find_phase(reservation.phase) : nullptr;
-    if (phase != nullptr) validation.candidate_outputs = phase->outputs;
+
+  // What the runtime itself requires of every output, whatever the adapter looked
+  // at: declared outputs are there, and the bytes on disk are the reported ones.
+  std::vector<IntermediateArtifactId> unhashed;
+  if (evidence.accepted) {
+    for (const OutputBinding& binding : validation.declared_outputs) {
+      const IntermediateArtifact* produced = nullptr;
+      for (const Ref<IntermediateArtifactId>& reference : validation.candidate_outputs) {
+        const IntermediateArtifact* artifact = pinned.artifacts.find(reference.id);
+        if (artifact != nullptr &&
+            canonical_path_key(artifact->path) == canonical_path_key(binding.path)) {
+          produced = artifact;
+        }
+      }
+      if (!binding.required) continue;
+      if (produced == nullptr || produced->state == ArtifactState::stale) {
+        refuse(StatusCode::output_missing, ArtifactState::stale,
+               "a required output was not produced: " + binding.logical_name);
+        break;
+      }
+      if (produced->size_bytes == 0 && !binding.allow_empty) {
+        refuse(StatusCode::output_empty, ArtifactState::corrupt,
+               "a required output is empty: " + binding.logical_name);
+        break;
+      }
+    }
   }
-  const Result<ValidationEvidence> evidence = adapter->validate_outputs(validation);
-  if (!evidence) return evidence.status();
+  if (evidence.accepted) {
+    for (const Ref<IntermediateArtifactId>& reference : validation.candidate_outputs) {
+      const IntermediateArtifact* artifact = pinned.artifacts.find(reference.id);
+      if (artifact == nullptr) continue;
+      if (artifact->content.zero()) {
+        if (pinned.policy.require_content_digest) {
+          refuse(StatusCode::output_validation_failed, ArtifactState::unknown,
+                 "an output carries no content digest: " + artifact->path.string());
+          break;
+        }
+        unhashed.push_back(artifact->id);
+        continue;
+      }
+      Digest observed;
+      if (!Digest::of_file(artifact->path, observed) || observed != artifact->content) {
+        refuse(StatusCode::output_corrupt, ArtifactState::corrupt,
+               "an output on disk does not match its reported digest: " + artifact->path.string());
+        break;
+      }
+    }
+  }
+  if (evidence.accepted && pinned.policy.validation_timeout_millis != 0 &&
+      monotonic_nanos() - started >
+          static_cast<std::uint64_t>(pinned.policy.validation_timeout_millis) * 1000000ull) {
+    refuse(StatusCode::output_validation_failed, ArtifactState::unknown,
+           "output validation exceeded the policy timeout");
+  }
 
   const std::lock_guard<std::recursive_mutex> guard(mutex);
-  CompilerSession* session = find(reservation.session);
-  if (session == nullptr) return Status(StatusCode::not_found, "session disappeared");
-  PhaseRecord* phase = session->find_phase(reservation.phase);
-  if (phase == nullptr) return Status(StatusCode::not_found, "phase disappeared");
+  CompilerSession* session = nullptr;
+  const Result<PhaseRecord*> found = current_phase(session);
+  if (!found) return found.status();
+  PhaseRecord* phase = found.value();
   for (const Ref<IntermediateArtifactId>& reference : phase->outputs) {
-    const Result<VoidResult> applied = evidence.value().accepted
-                                           ? artifacts.set_state(reference.id, ArtifactState::valid,
-                                                                 evidence.value().detail)
-                                           : artifacts.set_state(reference.id,
-                                                                 evidence.value().state == ArtifactState::unknown
-                                                                     ? ArtifactState::corrupt
-                                                                     : evidence.value().state,
-                                                                 evidence.value().detail);
+    // An output without a digest stays UNKNOWN, so nothing can consume it.
+    if (evidence.accepted &&
+        std::find(unhashed.begin(), unhashed.end(), reference.id) != unhashed.end()) {
+      continue;
+    }
+    const ArtifactState state = evidence.accepted ? ArtifactState::valid
+                                : evidence.state == ArtifactState::unknown ||
+                                        evidence.state == ArtifactState::valid
+                                    ? ArtifactState::corrupt
+                                    : evidence.state;
+    const VoidResult applied = artifacts.set_state(reference.id, state, evidence.detail);
     if (!applied) return applied.status();
   }
-  if (!evidence.value().accepted) {
-    phase->failure = classify_status(evidence.value().refusal);
-    phase->last_status = evidence.value().refusal;
-    phase->last_detail = evidence.value().detail;
-    if (phase->attempts.size() > 0) {
-      phase->attempts.back().terminal_state = PhaseState::failed;
-      phase->attempts.back().failure = phase->failure;
-    }
-    record_transition(*phase, PhaseState::failed, evidence.value().detail);
-    session->updated_at_nanos = monotonic_nanos();
+  if (!evidence.accepted) {
+    fail_attempt(*session, *phase, classify_status(evidence.refusal), evidence.refusal,
+                 evidence.detail);
     const VoidResult persisted = persist(*session);
     if (!persisted) return persisted.status();
     return evidence;
   }
-  last_validation[phase->id.value()] = evidence.value();
+  last_validation[phase->id.value()] = evidence;
   record_transition(*phase, PhaseState::commit_ready, "output validation accepted");
   session->updated_at_nanos = monotonic_nanos();
   const VoidResult persisted = persist(*session);
@@ -2068,8 +2566,13 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
         phase->last_status = StatusCode::integrity_unproven;
         phase->last_detail = "toolchain could not be re-probed at commit: " +
                              observed.status().message();
+        if (!phase->attempts.empty()) {
+          phase->attempts.back().terminal_state = PhaseState::fenced;
+          phase->attempts.back().failure = phase->failure;
+        }
         record_transition(*phase, PhaseState::fenced, phase->last_detail);
         (void)artifacts.revoke_phase_outputs(phase->id, phase->generation, phase->last_detail);
+        (void)leases.revoke(phase->lease.id, phase->last_detail);
         session->generation = session->generation.next();
         const VoidResult persisted = persist(*session);
         if (!persisted) return persisted.status();
@@ -2096,7 +2599,26 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
   // that must still hold are the toolchain, target, environment, policy, source,
   // IR, compilation, attempt, phase, and lease generations.
   observation.session_generation = reservation.authority.session_generation;
-  const AuthorityVerdict verdict = compare_authority(reservation.authority, observation);
+  // The sources and the consumed intermediates are files. One that was replaced
+  // while the compiler ran means the output was not built from what is recorded.
+  for (const Ref<SourceId>& reference : session->sources) {
+    const SourceUnit* unit = sources.find(reference.id);
+    if (unit == nullptr || unit->generation != reference.generation ||
+        !sources.verify_unchanged(*unit)) {
+      observation.source_current = false;
+    }
+  }
+  AuthorityVerdict verdict = compare_authority(reservation.authority, observation);
+  if (authority_verdict_is_current(verdict)) {
+    for (const Ref<IntermediateArtifactId>& reference : phase->inputs) {
+      const IntermediateArtifact* input = artifacts.find(reference.id);
+      if (input != nullptr && input->authority == AuthorityState::authoritative) {
+        const Result<ArtifactState> observed = artifacts.revalidate(reference.id);
+        if (observed && observed.value() == ArtifactState::valid) continue;
+      }
+      verdict = AuthorityVerdict::unknown;
+    }
+  }
   if (!authority_verdict_is_current(verdict)) {
     // The phase physically finished, but its output may not become current.
     stale_commit_total.fetch_add(1);
@@ -2164,12 +2686,22 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
   provenance_record.adapter = session->adapter_name;
   provenance_record.verdict = AuthorityVerdict::valid;
   provenance_record.detail = "phase committed with current authority";
-  const ProvenanceRecord& stored_provenance = provenance.append(provenance_record);
+  const ProvenanceId stored_provenance = provenance.append(provenance_record).id;
+  // Taken back when the commit cannot be recorded.
+  std::vector<IntermediateArtifact> uncommitted;
   for (const Ref<IntermediateArtifactId>& reference : phase->outputs) {
     if (IntermediateArtifact* artifact = artifacts.find_mutable(reference.id)) {
-      artifact->provenance = stored_provenance.id;
+      uncommitted.push_back(*artifact);
+      artifact->provenance = stored_provenance;
+      artifact->generation = artifact->generation.next();
     }
   }
+  const auto take_back = [this, &uncommitted, stored_provenance]() {
+    for (const IntermediateArtifact& artifact : uncommitted) {
+      if (IntermediateArtifact* live = artifacts.find_mutable(artifact.id)) *live = artifact;
+    }
+    provenance.withdraw(stored_provenance);
+  };
 
   // Publish: build the committed projection, persist it, and only then make it
   // visible. A failed persist leaves the previous state authoritative.
@@ -2184,9 +2716,13 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
   record_transition(*committed_phase, PhaseState::committed,
                     "authority revalidated and outputs committed");
   for (const Ref<IntermediateArtifactId>& reference : committed_phase->outputs) {
-    const Result<VoidResult> applied =
+    const IntermediateArtifact* artifact = artifacts.find(reference.id);
+    // An output that stayed UNKNOWN is recorded, but nothing may consume it.
+    if (artifact != nullptr && artifact->state == ArtifactState::unknown) continue;
+    const VoidResult applied =
         artifacts.set_authority(reference.id, AuthorityState::authoritative);
     if (!applied) {
+      take_back();
       return Status(StatusCode::internal_error, "committed artifact could not be made authoritative");
     }
   }
@@ -2205,7 +2741,7 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
       committed_phase->id == committed.plan.topological_order().back()) {
     for (const Ref<IntermediateArtifactId>& reference : committed_phase->outputs) {
       const IntermediateArtifact* artifact = artifacts.find(reference.id);
-      if (artifact == nullptr) continue;
+      if (artifact == nullptr || !artifact->consumable()) continue;
       if (artifact->format != ObjectFormat::coff_image && artifact->format != ObjectFormat::elf) {
         continue;
       }
@@ -2225,11 +2761,25 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
       candidate.path = artifact->path;
       candidate.content = artifact->content;
       candidate.size_bytes = artifact->size_bytes;
-      candidate.lineage = committed.intermediates;
+      candidate.provenance = stored_provenance;
+      // The lineage is what the candidate was built from. Outputs of attempts
+      // that failed are intermediates of the session, not ancestors.
+      for (const Ref<IntermediateArtifactId>& output : committed_phase->outputs) {
+        const Result<std::vector<Ref<IntermediateArtifactId>>> traced =
+            provenance.trace_lineage(artifacts, output.id);
+        if (!traced) {
+          take_back();
+          return traced.status();
+        }
+        candidate.lineage.insert(candidate.lineage.end(), traced.value().begin(),
+                                 traced.value().end());
+      }
       std::sort(candidate.lineage.begin(), candidate.lineage.end(),
                 [](const Ref<IntermediateArtifactId>& a, const Ref<IntermediateArtifactId>& b) {
                   return a.id < b.id;
                 });
+      candidate.lineage.erase(std::unique(candidate.lineage.begin(), candidate.lineage.end()),
+                              candidate.lineage.end());
       candidate.complete_lineage = true;
       candidate.registered_at_nanos = monotonic_nanos();
       // Cite the checks that justified this candidate so that the artifact
@@ -2268,18 +2818,12 @@ Result<PhaseRunReport> Runtime::Impl::commit_reserved(Reservation& reservation,
   }
 
   const VoidResult persisted = persist(committed);
-  if (!persisted) return persisted.status();
-  *session = committed;
-
-  const ProvenanceRecord* live_provenance = provenance.find(stored_provenance.id);
-  PhaseRecord* live_phase = session->find_phase(phase->id);
-  live_phase->outputs = phase->outputs;
-  for (const Ref<IntermediateArtifactId>& reference : live_phase->outputs) {
-    if (IntermediateArtifact* artifact = artifacts.find_mutable(reference.id)) {
-      if (live_provenance != nullptr) artifact->provenance = live_provenance->id;
-      artifact->generation = artifact->generation.next();
-    }
+  if (!persisted) {
+    take_back();
+    return persisted.status();
   }
+  *session = committed;
+  PhaseRecord* live_phase = session->find_phase(reservation.phase);
   (void)leases.revoke(live_phase->lease.id, "phase committed");
   commit_total.fetch_add(1);
 
@@ -2360,13 +2904,13 @@ Result<std::unique_ptr<Runtime>> Runtime::create(RuntimeOptions options) {
                     "existing durable state is not trustworthy: " + previous.value().detail);
     }
     impl.epoch = previous.value().runtime_epoch + 1;
-    const Result<std::uint64_t> epoch_sequence = impl.persistence->record_epoch(impl.epoch);
-    if (!epoch_sequence) return epoch_sequence.status();
 
+    // Everything is decoded before anything is written, so a refused load leaves
+    // the state as it was.
+    std::unordered_map<std::uint64_t, SessionBundle> latest;
+    std::vector<std::uint64_t> order;
     if (options.recover_on_load) {
       // Replay: the last bundle written for a session identity wins.
-      std::unordered_map<std::uint64_t, SessionBundle> latest;
-      std::vector<std::uint64_t> order;
       for (const JournalRecord& record : previous.value().records) {
         // Only records that carry a session projection are decoded as one; every
         // other record kind is informational and is not a defect.
@@ -2378,14 +2922,27 @@ Result<std::unique_ptr<Runtime>> Runtime::create(RuntimeOptions options) {
         }
         const Result<SessionBundle> bundle = decode_session_bundle(record.payload);
         if (!bundle) {
-          impl.persisted_defects += 1;
-          continue;
+          // Skipping it would bring an older state of the session back.
+          return Status(StatusCode::persistence_corrupt,
+                        "session record " + std::to_string(record.sequence) +
+                            " cannot be decoded: " + bundle.status().message());
         }
         const std::uint64_t key = bundle.value().session.id.value();
         if (latest.find(key) == latest.end()) order.push_back(key);
         latest[key] = bundle.value();
       }
       std::sort(order.begin(), order.end());
+    }
+    // Loading changes every session. A journal near its ceiling has no room for
+    // that, so it is replaced in one step by the loaded state and the new epoch.
+    bool replace_journal = options.recover_on_load && impl.persistence->rotation_due();
+    if (!replace_journal) {
+      const Result<std::uint64_t> epoch_sequence = impl.persistence->record_epoch(impl.epoch);
+      if (!epoch_sequence) return epoch_sequence.status();
+    }
+
+    if (options.recover_on_load) {
+      impl.rotation_allowed = false;
       for (const std::uint64_t key : order) {
         SessionBundle& bundle = latest[key];
         // Reload the authority the session was bound to before adopting it.
@@ -2400,21 +2957,24 @@ Result<std::unique_ptr<Runtime>> Runtime::create(RuntimeOptions options) {
           const Result<TargetIdentity> identity = decode_target_identity(bundle.target);
           if (!identity) return identity.status();
           const Result<Ref<TargetId>> registered =
-              impl.targets.intern_as(identity.value().id, identity.value().spec);
+              impl.targets.intern_as(identity.value().id, identity.value().spec,
+                                     identity.value().generation);
           if (!registered) return registered.status();
         }
         if (!bundle.environment.empty()) {
           const Result<EnvironmentIdentity> identity = decode_environment_identity(bundle.environment);
           if (!identity) return identity.status();
           const Result<Ref<EnvironmentId>> registered =
-              impl.environments.intern_as(identity.value().id, identity.value().spec);
+              impl.environments.intern_as(identity.value().id, identity.value().spec,
+                                          identity.value().generation);
           if (!registered) return registered.status();
         }
         if (!bundle.policy.empty()) {
           const Result<PolicyIdentity> identity = decode_policy_identity(bundle.policy);
           if (!identity) return identity.status();
           const Result<Ref<PolicyId>> registered =
-              impl.policies.intern_as(identity.value().id, identity.value().spec);
+              impl.policies.intern_as(identity.value().id, identity.value().spec,
+                                      identity.value().generation);
           if (!registered) return registered.status();
         }
         for (const std::string& encoded : bundle.sources) {
@@ -2440,21 +3000,33 @@ Result<std::unique_ptr<Runtime>> Runtime::create(RuntimeOptions options) {
           if (!registered) return registered.status();
         }
         CompilerSession session = bundle.session;
-        impl.session_ids.observe(session.id);
+        impl.observe_identities(session);
         const VoidResult fenced =
             impl.fence_all_in_flight(session, "runtime restart fenced in-flight phase authority");
         if (!fenced) return fenced.status();
+        impl.forget_processes(session);
         session.epoch = EpochId::from_value(impl.epoch);
-        if (session.state != SessionState::committed && session.state != SessionState::retired) {
+        if (impl.needs_recovery(session.state)) {
           session.state = SessionState::recovering;
           session.recovery_state = RecoveryState::required;
         }
         session.generation = session.generation.next();
         session.updated_at_nanos = monotonic_nanos();
         (void)impl.cancel_flag(session.id);
-        const VoidResult persisted = impl.persist(session);
-        if (!persisted) return persisted.status();
+        if (!replace_journal) {
+          const VoidResult persisted = impl.persist(session);
+          if (!persisted && persisted.code() == StatusCode::persistence_bounds_exceeded) {
+            replace_journal = true;
+          } else if (!persisted) {
+            return persisted.status();
+          }
+        }
         impl.sessions.emplace(session.id.value(), std::move(session));
+      }
+      impl.rotation_allowed = true;
+      if (replace_journal) {
+        const VoidResult rotated = impl.rotate_journal();
+        if (!rotated) return rotated.status();
       }
       if (!order.empty()) {
         impl.evidence_log.record(EvidenceClass::real, "durable-state-recovered",
@@ -2514,7 +3086,10 @@ std::uint64_t Runtime::epoch() const noexcept { return impl_->epoch; }
 bool Runtime::is_shutting_down() const noexcept { return impl_->shutting_down.load(); }
 std::uint64_t Runtime::commit_count() const noexcept { return impl_->commit_total.load(); }
 std::uint64_t Runtime::stale_commit_count() const noexcept { return impl_->stale_commit_total.load(); }
-std::shared_ptr<PhaseExecutor> Runtime::executor() const noexcept { return impl_->executor; }
+std::shared_ptr<PhaseExecutor> Runtime::executor() const noexcept {
+  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+  return impl_->executor;
+}
 
 void Runtime::set_executor(std::shared_ptr<PhaseExecutor> executor) {
   const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
@@ -2523,7 +3098,17 @@ void Runtime::set_executor(std::shared_ptr<PhaseExecutor> executor) {
 
 std::shared_ptr<std::atomic<bool>> Runtime::session_cancel_flag(CompilerSessionId session) const {
   const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+  // Asking about an identity that is not in use must not leave a flag for the
+  // session that will get it.
+  if (impl_->find(session) == nullptr) return std::make_shared<std::atomic<bool>>(false);
   return impl_->cancel_flag(session);
+}
+
+std::optional<DiagnosticSet> Runtime::find_diagnostics(DiagnosticSetId id) const {
+  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+  const DiagnosticSet* set = impl_->diagnostics.find(id);
+  if (set == nullptr) return std::nullopt;
+  return *set;
 }
 
 Result<ToolchainIdentity> Runtime::probe_toolchain(ToolchainFamily family,
@@ -2552,26 +3137,39 @@ Result<Ref<ToolchainId>> Runtime::discover_toolchain(ToolchainFamily family,
 }
 
 Result<ToolchainMutation> Runtime::refresh_toolchain(ToolchainId id) {
-  const ToolchainIdentity* recorded = impl_->toolchains.find(id);
-  if (recorded == nullptr) {
-    return Status(StatusCode::toolchain_not_found, "toolchain is not registered: " + id.to_string());
+  ToolchainIdentity recorded;
+  std::shared_ptr<const CompilerAdapter> adapter;
+  {
+    const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+    const ToolchainIdentity* registered = impl_->toolchains.find(id);
+    if (registered == nullptr) {
+      return Status(StatusCode::toolchain_not_found,
+                    "toolchain is not registered: " + id.to_string());
+    }
+    recorded = *registered;
+    adapter = impl_->adapter_registry.find(recorded.family);
   }
-  const std::shared_ptr<const CompilerAdapter> adapter =
-      impl_->adapter_registry.find(recorded->family);
   if (adapter == nullptr) {
     return Status(StatusCode::unsupported, "no adapter is registered for this toolchain family");
   }
   ToolchainProbeRequest request;
-  request.family = recorded->family;
+  request.family = recorded.family;
   request.hash_components = true;
-  const Result<ToolchainIdentity> observed = adapter->reprobe_toolchain(*recorded, request);
+  const Result<ToolchainIdentity> observed = adapter->reprobe_toolchain(recorded, request);
   if (!observed) return observed.status();
   const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+  const ToolchainIdentity* registered = impl_->toolchains.find(id);
+  if (registered == nullptr || registered->generation != recorded.generation) {
+    return Status(StatusCode::stale_toolchain_generation,
+                  "the toolchain generation moved while it was re-probed");
+  }
   const Result<ToolchainMutation> mutation = impl_->toolchains.refresh(observed.value());
   if (!mutation) return mutation.status();
   if (mutation.value().mutated) {
     impl_->evidence_log.record(EvidenceClass::real, "toolchain-mutated", mutation.value().detail,
                                observed.value().evidence_digest);
+    const VoidResult persisted = impl_->persist_bound_to(id);
+    if (!persisted) return persisted.status();
   }
   return mutation;
 }
@@ -2581,6 +3179,8 @@ Result<ToolchainMutation> Runtime::invalidate_toolchain(ToolchainId id, std::str
   const Result<ToolchainMutation> mutation = impl_->toolchains.invalidate(id, std::move(reason));
   if (!mutation) return mutation.status();
   impl_->evidence_log.record(EvidenceClass::real, "toolchain-invalidated", mutation.value().detail);
+  const VoidResult persisted = impl_->persist_bound_to(id);
+  if (!persisted) return persisted.status();
   return mutation;
 }
 
@@ -2591,6 +3191,8 @@ Result<ToolchainMutation> Runtime::apply_toolchain_observation(const ToolchainId
   if (mutation.value().mutated) {
     impl_->evidence_log.record(EvidenceClass::real, "toolchain-observed-changed",
                                mutation.value().detail, observed.evidence_digest);
+    const VoidResult persisted = impl_->persist_bound_to(observed.id);
+    if (!persisted) return persisted.status();
   }
   return mutation;
 }
@@ -2627,14 +3229,25 @@ Result<Ref<CompilerSessionId>> Runtime::adopt_session(CompilerSession session) {
   if (impl_->find(session.id) != nullptr) {
     return Status(StatusCode::already_exists, "session identity is already registered");
   }
-  impl_->session_ids.observe(session.id);
+  for (const auto& [key, other] : impl_->sessions) {
+    (void)key;
+    for (const PhaseNode& node : session.plan.nodes()) {
+      if (other.find_phase(node.id) != nullptr) {
+        return Status(StatusCode::already_exists,
+                      "a phase identity of the adopted session is already registered: " +
+                          node.id.to_string());
+      }
+    }
+  }
+  impl_->observe_identities(session);
   const VoidResult fenced =
       impl_->fence_all_in_flight(session, "session adoption fenced in-flight authority");
   if (!fenced) return fenced.status();
+  impl_->forget_processes(session);
   session.epoch = EpochId::from_value(impl_->epoch);
   session.generation = session.generation.next();
   session.updated_at_nanos = monotonic_nanos();
-  if (session.state != SessionState::committed && session.state != SessionState::retired) {
+  if (impl_->needs_recovery(session.state)) {
     session.state = SessionState::recovering;
     session.recovery_state = RecoveryState::required;
   }
@@ -2673,7 +3286,6 @@ Result<PhaseRunReport> Runtime::retry_phase(CompilerSessionId session, CompilerP
       report.detail = decision.reason;
       return report;
     }
-    found->session_retries_used += 1;
   }
   Result<PhaseRunReport> report = impl_->run_phase_impl(session, phase, true);
   if (report) report.value().retry = decision;
@@ -2686,112 +3298,109 @@ Result<CompileOutcome> Runtime::run_session(CompilerSessionId session) {
 
 VoidResult Runtime::cancel_phase(CompilerSessionId session, CompilerPhaseId phase,
                                  std::string reason) {
-  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
-  CompilerSession* found = impl_->find(session);
-  if (found == nullptr) {
-    return Status(StatusCode::not_found, "session is not registered");
-  }
-  PhaseRecord* record = found->find_phase(phase);
-  if (record == nullptr) {
-    return Status(StatusCode::not_found, "phase is not registered");
-  }
-  if (record->state == PhaseState::committed) {
-    return Status(StatusCode::duplicate_completion,
-                  "a committed phase cannot be cancelled; retire the session instead");
-  }
-  if (record->active_invocation.id.present() && impl_->executor != nullptr) {
-    const VoidResult cancelled = impl_->executor->cancel(record->active_invocation, reason);
-    (void)cancelled;
-  }
-  if (record->active_process.present()) {
-    const VoidResult terminated =
-        impl_->processes.terminate(record->active_process, record->active_process_generation, reason);
-    (void)terminated;
-  }
-  (void)impl_->leases.revoke(record->lease.id, reason);
-  (void)impl_->artifacts.revoke_phase_outputs(record->id, record->generation, reason);
-  if (phase_state_retains_commit_authority(record->state)) {
-    if (!record->attempts.empty()) {
-      record->attempts.back().terminal_state = PhaseState::cancelled;
-      record->attempts.back().failure = FailureClass::external_cancellation;
+  std::vector<Ref<InvocationId>> running;
+  VoidResult persisted;
+  {
+    const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+    CompilerSession* found = impl_->find(session);
+    if (found == nullptr) {
+      return Status(StatusCode::not_found, "session is not registered");
     }
-    record->failure = FailureClass::external_cancellation;
-    record->last_status = StatusCode::cancelled;
-    record->last_detail = reason;
-    impl_->record_transition(*record, PhaseState::cancelled, reason);
+    PhaseRecord* record = found->find_phase(phase);
+    if (record == nullptr) {
+      return Status(StatusCode::not_found, "phase is not registered");
+    }
+    if (record->state == PhaseState::committed) {
+      return Status(StatusCode::duplicate_completion,
+                    "a committed phase cannot be cancelled; retire the session instead");
+    }
+    running.push_back(impl_->cancel_phase_record(*record, reason));
+    found->generation = found->generation.next();
+    found->updated_at_nanos = monotonic_nanos();
+    persisted = impl_->persist(*found);
+    impl_->evidence_log.record(EvidenceClass::real, "phase-cancelled",
+                               "phase " + phase.to_string() + " cancelled: " + reason);
   }
-  record->active_invocation = Ref<InvocationId>{};
-  found->generation = found->generation.next();
-  found->updated_at_nanos = monotonic_nanos();
-  const VoidResult persisted = impl_->persist(*found);
-  if (!persisted) return persisted.status();
-  impl_->evidence_log.record(EvidenceClass::real, "phase-cancelled",
-                             "phase " + phase.to_string() + " cancelled: " + reason);
-  return VoidResult{};
+  // The withdrawn invocation can no longer commit. Its process is stopped without
+  // the lock, because a remote worker has to answer.
+  impl_->stop_invocations(running, reason);
+  return persisted;
 }
 
 VoidResult Runtime::cancel_session(CompilerSessionId session, std::string reason) {
+  std::vector<Ref<InvocationId>> running;
+  VoidResult persisted;
   {
-    const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
-    const std::shared_ptr<std::atomic<bool>> flag = impl_->cancel_flag(session);
-    flag->store(true);
-  }
-  std::vector<CompilerPhaseId> phases;
-  {
+    // One step under one lock: a phase that is cancelled while its successor is
+    // still allowed to start would let the session run on.
     const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
     CompilerSession* found = impl_->find(session);
     if (found == nullptr) {
       return Status(StatusCode::not_found, "session is not registered");
     }
-    phases = found->plan.topological_order();
+    if (found->state == SessionState::committed) {
+      return Status(StatusCode::duplicate_completion,
+                    "a committed session cannot be cancelled; retire it instead");
+    }
+    if (found->state == SessionState::retired) {
+      return Status(StatusCode::session_retired, "the session is retired");
+    }
+    impl_->cancel_flag(session)->store(true);
+    for (const CompilerPhaseId id : found->plan.topological_order()) {
+      PhaseRecord* record = found->find_phase(id);
+      if (record == nullptr || record->state == PhaseState::committed) continue;
+      running.push_back(impl_->cancel_phase_record(*record, reason));
+    }
+    found->state = SessionState::cancelled;
+    found->failure_detail = reason;
+    found->generation = found->generation.next();
+    found->updated_at_nanos = monotonic_nanos();
+    persisted = impl_->persist(*found);
+    impl_->evidence_log.record(EvidenceClass::real, "session-cancelled",
+                               "session " + session.to_string() + " cancelled: " + reason);
   }
-  for (const CompilerPhaseId phase : phases) {
-    const VoidResult cancelled = cancel_phase(session, phase, reason);
-    (void)cancelled;
-  }
-  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
-  CompilerSession* found = impl_->find(session);
-  if (found == nullptr) {
-    return Status(StatusCode::not_found, "session is not registered");
-  }
-  found->state = SessionState::cancelled;
-  found->failure_detail = reason;
-  found->generation = found->generation.next();
-  found->updated_at_nanos = monotonic_nanos();
-  return impl_->persist(*found);
+  impl_->stop_invocations(running, reason);
+  return persisted;
 }
 
 VoidResult Runtime::retire_session(CompilerSessionId session, std::string reason) {
+  std::vector<Ref<InvocationId>> running;
+  VoidResult persisted;
   {
     const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
     CompilerSession* found = impl_->find(session);
     if (found == nullptr) {
       return Status(StatusCode::not_found, "session is not registered");
     }
-    const std::shared_ptr<std::atomic<bool>> flag = impl_->cancel_flag(session);
-    flag->store(true);
+    impl_->cancel_flag(session)->store(true);
     for (const CompilerPhaseId id : found->plan.topological_order()) {
       PhaseRecord* record = found->find_phase(id);
       if (record == nullptr) continue;
+      if (phase_state_may_hold_process(record->state)) running.push_back(record->active_invocation);
       (void)impl_->leases.revoke(record->lease.id, reason);
-      if (record->active_process.present()) {
-        const VoidResult terminated = impl_->processes.terminate(
-            record->active_process, record->active_process_generation, reason);
-        (void)terminated;
-      }
+      (void)impl_->artifacts.revoke_phase_outputs(record->id, record->generation, reason);
       if (record->state != PhaseState::retired) {
         impl_->record_transition(*record, PhaseState::retired, reason);
       }
+      // A completion that arrives later finds no invocation to complete.
+      record->active_invocation = Ref<InvocationId>{};
+      impl_->last_outcomes.erase(record->id.value());
+      impl_->last_validation.erase(record->id.value());
     }
     found->state = SessionState::retired;
     found->failure_detail = reason;
     found->generation = found->generation.next();
     found->updated_at_nanos = monotonic_nanos();
-    const VoidResult persisted = impl_->persist(*found);
-    if (!persisted) return persisted.status();
+    persisted = impl_->persist(*found);
+    impl_->remove_staged_sources(session);
   }
-  (void)impl_->workspaces.cleanup_all();
-  return VoidResult{};
+  impl_->stop_invocations(running, reason);
+  if (persisted && impl_->options.workspace.cleanup_on_retire) {
+    // Only the directories of this session: the others are in use.
+    std::error_code ec;
+    std::filesystem::remove_all(impl_->options.workspace.base_directory / session.to_string(), ec);
+  }
+  return persisted;
 }
 
 Result<PhaseRunReport> Runtime::report_output(CompilerSessionId session, CompilerPhaseId phase,
@@ -2816,6 +3425,30 @@ Result<PhaseRunReport> Runtime::report_output(CompilerSessionId session, Compile
     return Status(StatusCode::stale_invocation,
                   "reported invocation is not the current one for this phase generation");
   }
+  if (record->committed() || record->produced_pending_commit()) {
+    // This invocation completed before. The same completion is answered with the
+    // existing result; another one must not touch what was recorded.
+    std::vector<std::string> reported;
+    std::vector<std::string> recorded;
+    for (const OutputDescriptor& output : outputs) {
+      if (output.exists) reported.push_back(output.content.to_hex());
+    }
+    for (const Ref<IntermediateArtifactId>& reference : record->outputs) {
+      const IntermediateArtifact* artifact = impl_->artifacts.find(reference.id);
+      if (artifact != nullptr && !artifact->content.zero()) {
+        recorded.push_back(artifact->content.to_hex());
+      }
+    }
+    if (process.exited_zero() &&
+        content_set_digest(std::move(reported)) == content_set_digest(std::move(recorded))) {
+      PhaseRunReport existing = impl_->phase_status_report(session, phase);
+      existing.status = StatusCode::duplicate_completion;
+      existing.detail = "an equivalent completion was already recorded for this phase generation";
+      return existing;
+    }
+    return Status(StatusCode::divergent_completion,
+                  "a different completion was already recorded for this phase generation");
+  }
   Reservation reservation;
   reservation.session = session;
   reservation.phase = phase;
@@ -2824,7 +3457,6 @@ Result<PhaseRunReport> Runtime::report_output(CompilerSessionId session, Compile
   reservation.attempt = record->attempts.empty() ? AttemptId{} : record->attempts.back().id;
   reservation.kind = record->kind;
   reservation.authority = authority_from_session(*found, *record);
-
   ExecutionReport report;
   report.executed = process.termination == ProcessTermination::exited ||
                     process.termination == ProcessTermination::crashed;
@@ -2907,39 +3539,46 @@ Result<PhaseRunReport> Runtime::fail_phase(CompilerSessionId session, CompilerPh
                                            CompilerPhaseGeneration phase_generation,
                                            FailureClass failure, StatusCode status,
                                            std::string detail) {
-  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
-  CompilerSession* found = impl_->find(session);
-  if (found == nullptr) {
-    return Status(StatusCode::not_found, "session is not registered");
+  std::vector<Ref<InvocationId>> running;
+  Result<PhaseRunReport> outcome = PhaseRunReport{};
+  {
+    const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+    CompilerSession* found = impl_->find(session);
+    if (found == nullptr) {
+      return Status(StatusCode::not_found, "session is not registered");
+    }
+    PhaseRecord* record = found->find_phase(phase);
+    if (record == nullptr) {
+      return Status(StatusCode::not_found, "phase is not registered");
+    }
+    if (record->generation != phase_generation) {
+      return Status(StatusCode::stale_phase_generation,
+                    "failed outcome names a stale phase generation");
+    }
+    if (record->state == PhaseState::committed) {
+      return Status(StatusCode::duplicate_completion, "a committed phase cannot be failed");
+    }
+    if (!phase_state_retains_commit_authority(record->state) &&
+        record->state != PhaseState::failed) {
+      return Status(StatusCode::phase_retired,
+                    std::string("phase is ") + std::string(to_string(record->state)) +
+                        " and has no outcome left to report");
+    }
+    if (phase_state_may_hold_process(record->state)) running.push_back(record->active_invocation);
+    impl_->fail_attempt(*found, *record, failure, status, detail);
+    found->generation = found->generation.next();
+    const VoidResult persisted = impl_->persist(*found);
+    if (persisted) {
+      outcome = impl_->phase_status_report(session, phase);
+    } else {
+      outcome = persisted.status();
+    }
+    // A completion of the failed invocation that arrives later must not replace
+    // the reported failure, which decides whether a retry is allowed.
+    record->active_invocation = Ref<InvocationId>{};
   }
-  PhaseRecord* record = found->find_phase(phase);
-  if (record == nullptr) {
-    return Status(StatusCode::not_found, "phase is not registered");
-  }
-  if (record->generation != phase_generation) {
-    return Status(StatusCode::stale_phase_generation, "failed outcome names a stale phase generation");
-  }
-  if (record->state == PhaseState::committed) {
-    return Status(StatusCode::duplicate_completion, "a committed phase cannot be failed");
-  }
-  record->failure = failure;
-  record->last_status = status;
-  record->last_detail = detail;
-  if (!record->attempts.empty()) {
-    record->attempts.back().terminal_state = PhaseState::failed;
-    record->attempts.back().failure = failure;
-    record->attempts.back().status = status;
-  }
-  if (phase_state_retains_commit_authority(record->state)) {
-    impl_->record_transition(*record, PhaseState::failed, detail);
-  }
-  (void)impl_->artifacts.revoke_phase_outputs(record->id, record->generation, detail);
-  (void)impl_->leases.revoke(record->lease.id, detail);
-  found->generation = found->generation.next();
-  found->updated_at_nanos = monotonic_nanos();
-  const VoidResult persisted = impl_->persist(*found);
-  if (!persisted) return persisted.status();
-  return impl_->phase_status_report(session, phase);
+  impl_->stop_invocations(running, detail);
+  return outcome;
 }
 
 Result<AuthorityVerdict> Runtime::check_authority(CompilerSessionId session,
@@ -3002,49 +3641,92 @@ Result<RecoveryPlan> Runtime::plan_recovery(CompilerSessionId session) const {
 }
 
 Result<RecoveryPlan> Runtime::apply_recovery(CompilerSessionId session) {
-  Result<RecoveryPlan> plan = impl_->plan_recovery_impl(session);
-  if (!plan) return plan.status();
-  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
-  CompilerSession* found = impl_->find(session);
-  if (found == nullptr) {
-    return Status(StatusCode::not_found, "session is not registered");
-  }
-  RecoveryPlanner planner;
-  const Result<std::size_t> revalidated = planner.apply_revalidation(plan.value(), impl_->artifacts);
-  if (!revalidated) return revalidated.status();
-  found->recovery = plan.value().id;
-  found->recovery_generation = plan.value().generation;
-  found->recovery_state =
-      plan.value().requires_operator ? RecoveryState::manual_required : RecoveryState::resolved;
-  if (found->state == SessionState::recovering && !plan.value().requires_operator) {
-    found->state = SessionState::active;
-    const std::vector<CompilerPhaseId> phases = found->plan.topological_order();
-    for (const CompilerPhaseId id : phases) {
-      PhaseRecord* record = found->find_phase(id);
-      if (record == nullptr) continue;
-      if (record->state == PhaseState::committed || record->state == PhaseState::failed ||
-          record->state == PhaseState::cancelled || record->state == PhaseState::retired) {
-        continue;
-      }
-      if (phase_state_retains_commit_authority(record->state)) {
-        impl_->record_transition(*record, PhaseState::ready,
-                                 "recovery resumed from the last authoritative boundary");
-      } else if (record->state == PhaseState::fenced) {
-        impl_->record_transition(*record, PhaseState::retired,
-                                 "recovery retired a fenced phase generation");
-      }
-      record->failure = FailureClass::none;
-      record->last_status = StatusCode::ok;
-      record->last_detail.clear();
+  std::vector<Ref<InvocationId>> running;
+  Result<RecoveryPlan> plan = Status(StatusCode::internal_error, "recovery was not planned");
+  {
+    // Planned and applied under one lock: the plan holds for this state only.
+    const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+    CompilerSession* found = impl_->find(session);
+    if (found == nullptr) {
+      return Status(StatusCode::not_found, "session is not registered");
     }
-  } else if (plan.value().requires_operator) {
-    found->state = SessionState::recovering;
+    if (found->state == SessionState::retired || found->state == SessionState::cancelled) {
+      return Status(StatusCode::recovery_unsupported,
+                    std::string("session is ") + std::string(to_string(found->state)) +
+                        " and is not revived by recovery");
+    }
+    plan = impl_->plan_recovery_impl(session);
+    if (!plan) return plan.status();
+    const CompilerSession before = *found;
+    RecoveryPlanner planner;
+    const Result<std::size_t> revalidated =
+        planner.apply_revalidation(plan.value(), impl_->artifacts);
+    if (!revalidated) return revalidated.status();
+    found->recovery = plan.value().id;
+    found->recovery_generation = plan.value().generation;
+    found->recovery_state =
+        plan.value().requires_operator ? RecoveryState::manual_required : RecoveryState::resolved;
+    if (plan.value().requires_operator) {
+      found->state = SessionState::recovering;
+    } else {
+      const bool restarted = found->state == SessionState::recovering;
+      std::unordered_set<std::uint64_t> rebuilt;
+      for (const CompilerPhaseId id : found->plan.topological_order()) {
+        PhaseRecord* record = found->find_phase(id);
+        if (record == nullptr) continue;
+        // A committed phase whose output is gone or changed is rebuilt, and with
+        // it everything that was built from it.
+        bool rebuild = std::any_of(record->depends_on.begin(), record->depends_on.end(),
+                                   [&rebuilt](CompilerPhaseId dependency) {
+                                     return rebuilt.count(dependency.value()) != 0;
+                                   }) &&
+                       record->state != PhaseState::cancelled;
+        if (record->state == PhaseState::committed) {
+          for (const Ref<IntermediateArtifactId>& output : record->outputs) {
+            const IntermediateArtifact* artifact = impl_->artifacts.find(output.id);
+            if (artifact == nullptr || artifact->authority == AuthorityState::revoked) rebuild = true;
+          }
+        }
+        if (rebuild) {
+          if (phase_state_may_hold_process(record->state)) {
+            running.push_back(record->active_invocation);
+          }
+          impl_->begin_new_generation(*record, "recovery rebuilds the phase");
+          rebuilt.insert(id.value());
+        } else if (restarted && record->state == PhaseState::fenced) {
+          // Process death means a restart of the phase. The fenced generation can
+          // never commit, so the restart gets a generation of its own.
+          impl_->begin_new_generation(*record,
+                                      "recovery restarts the phase from its last authoritative "
+                                      "boundary");
+        }
+      }
+      if (found->candidate_present) {
+        for (const Ref<IntermediateArtifactId>& ancestor : found->candidate.lineage) {
+          const IntermediateArtifact* artifact = impl_->artifacts.find(ancestor.id);
+          if (artifact != nullptr && artifact->authority != AuthorityState::revoked) continue;
+          found->candidate = FinalCandidate{};
+          found->candidate_present = false;
+          break;
+        }
+      }
+      if (restarted || found->state == SessionState::failed ||
+          (found->state == SessionState::committed && !rebuilt.empty())) {
+        found->state = found->candidate_present && found->all_mandatory_committed()
+                           ? SessionState::committed
+                           : SessionState::active;
+      }
+    }
+    found->generation = found->generation.next();
+    found->updated_at_nanos = monotonic_nanos();
+    const VoidResult persisted = impl_->persist(*found);
+    if (!persisted) {
+      *found = before;
+      return persisted.status();
+    }
+    impl_->evidence_log.record(EvidenceClass::real, "recovery-applied", plan.value().describe());
   }
-  found->generation = found->generation.next();
-  found->updated_at_nanos = monotonic_nanos();
-  const VoidResult persisted = impl_->persist(*found);
-  if (!persisted) return persisted.status();
-  impl_->evidence_log.record(EvidenceClass::real, "recovery-applied", plan.value().describe());
+  impl_->stop_invocations(running, "recovery rebuilds the phase");
   return plan;
 }
 
@@ -3080,6 +3762,10 @@ VoidResult Runtime::snapshot() {
   const std::string payload = state.encode();
   const VoidResult written = impl_->persistence->write_snapshot(payload, state.last_sequence);
   if (!written) return written.status();
+  // The journal alone is what a restart loads, so it starts afresh with the
+  // current state of every session. That is what makes room below its ceiling.
+  const VoidResult rotated = impl_->rotate_journal();
+  if (!rotated) return rotated.status();
   impl_->evidence_log.record(EvidenceClass::real, "snapshot-written",
                              std::to_string(state.encoded_sessions.size()) + " session(s)");
   return VoidResult{};
@@ -3121,6 +3807,8 @@ Result<AuditReport> Runtime::audit() const {
 
 VoidResult Runtime::shutdown() {
   if (impl_ == nullptr) return VoidResult{};
+  std::vector<Ref<InvocationId>> withdrawn;
+  VoidResult outcome;
   {
     const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
     if (impl_->shutting_down.exchange(true)) {
@@ -3135,10 +3823,13 @@ VoidResult Runtime::shutdown() {
       (void)key;
       if (session.state == SessionState::retired || session.state == SessionState::committed) continue;
       const VoidResult fenced =
-          impl_->fence_all_in_flight(session, "runtime shutdown fenced in-flight authority");
+          impl_->fence_all_in_flight(session, "runtime shutdown fenced in-flight authority",
+                                     &withdrawn);
       (void)fenced;
     }
   }
+  // Children of this process and of a connected worker alike.
+  impl_->stop_invocations(withdrawn, "runtime shutdown");
   (void)impl_->processes.terminate_all("runtime shutdown");
   impl_->processes.close();
   {
@@ -3152,18 +3843,45 @@ VoidResult Runtime::shutdown() {
       }
       session.updated_at_nanos = monotonic_nanos();
       const VoidResult persisted = impl_->persist(session);
-      (void)persisted;
+      // A stop whose state was not saved is not a clean one.
+      if (!persisted && outcome) outcome = persisted;
+    }
+
+    if (impl_->persistence != nullptr && !impl_->options.ephemeral_state) {
+      // The durable sessions name files. A restarted runtime continues from the
+      // committed ones, so only workspaces without any of them are removed.
+      std::unordered_set<std::string> needed;
+      for (const IntermediateArtifact& artifact : impl_->artifacts.list()) {
+        if (artifact.authority != AuthorityState::authoritative) continue;
+        for (std::filesystem::path directory = artifact.path.parent_path();
+             directory.has_relative_path(); directory = directory.parent_path()) {
+          needed.insert(canonical_path_key(directory));
+        }
+      }
+      for (const std::filesystem::path& root : impl_->workspaces.live_workspaces()) {
+        if (needed.count(canonical_path_key(root)) != 0) continue;
+        Workspace unused;
+        unused.root = root;
+        const VoidResult removed = impl_->workspaces.cleanup(unused);
+        (void)removed;
+      }
+    } else {
+      (void)impl_->workspaces.cleanup_all();
+      for (const auto& [key, session] : impl_->sessions) {
+        (void)key;
+        impl_->remove_staged_sources(session.id);
+      }
     }
   }
-  (void)impl_->workspaces.cleanup_all();
-  (void)remove_child_scratch();
+  remove_child_scratch(impl_->scratch_root);
   if (impl_->persistence != nullptr && impl_->options.ephemeral_state) {
     const VoidResult reset = impl_->persistence->reset();
-    (void)reset;
+    if (!reset && outcome) outcome = reset;
   }
+  const std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
   impl_->evidence_log.record(EvidenceClass::real, "runtime-shutdown",
                              "runtime stopped at epoch " + std::to_string(impl_->epoch));
-  return VoidResult{};
+  return outcome;
 }
 
 void Runtime::reopen() { impl_->shutting_down.store(false); }

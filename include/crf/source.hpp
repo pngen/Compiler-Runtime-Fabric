@@ -74,6 +74,7 @@ class CRF_API SourceRegistry {
 
   /// Recompute the on-disk digest and compare to the admitted value.
   CRF_NODISCARD bool verify_unchanged(const SourceUnit& unit) const;
+  void erase(SourceId id) { entries_.erase(id.value()); }
 
  private:
   std::unordered_map<std::uint64_t, SourceUnit> entries_;

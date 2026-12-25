@@ -39,8 +39,13 @@ class CRF_API PeerChannel {
   void start(Handler handler);
   /// Send a request and wait for the reply carrying the same request id.
   CRF_NODISCARD Result<Message> request(Message message);
+  /// End the connection without waiting for the reader thread.
+  void disconnect();
   void close();
+
   CRF_NODISCARD bool open() const;
+  /// True once the reader thread has served its last message.
+  CRF_NODISCARD bool finished() const noexcept { return finished_.load(); }
   CRF_NODISCARD const std::string& peer() const;
   CRF_NODISCARD std::uint64_t sent_requests() const noexcept;
   CRF_NODISCARD std::uint64_t received_requests() const noexcept;
@@ -58,6 +63,7 @@ class CRF_API PeerChannel {
   std::atomic<std::uint64_t> sent_{0};
   std::atomic<std::uint64_t> received_{0};
   std::atomic<bool> closed_{false};
+  std::atomic<bool> finished_{false};
 };
 
 /// Executor that dispatches phase execution to a connected worker.

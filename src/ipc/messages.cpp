@@ -44,6 +44,25 @@ struct Unpacker {
     if (!reader.text(v, 32768)) fail();
     return std::filesystem::path(v);
   }
+  /// An enum value the peer sent. One outside the vocabulary is refused: it
+  /// would otherwise be stored and make the stored state unreadable.
+  template <class Enum>
+  Enum enumeration(Enum last) {
+    const std::uint8_t raw = u8();
+    if (raw > static_cast<std::uint8_t>(last)) {
+      fail();
+      return static_cast<Enum>(0);
+    }
+    return static_cast<Enum>(raw);
+  }
+  StatusCode status() {
+    const std::uint16_t raw = u16();
+    if (raw > static_cast<std::uint16_t>(StatusCode::internal_error)) {
+      fail();
+      return StatusCode::internal_error;
+    }
+    return static_cast<StatusCode>(raw);
+  }
   Digest digest() {
     std::string hex;
     if (!reader.text(hex, 64) || hex.size() != 64) { fail(); return {}; }
@@ -105,7 +124,7 @@ EnvironmentSpec unpack_environment(Unpacker& unpacker) {
   for (std::uint64_t i = 0; i < inherited_count && unpacker.good(); ++i) {
     spec.inherited_variables.push_back(unpacker.str(1024));
   }
-  spec.locale_policy = static_cast<LocalePolicy>(unpacker.u8());
+  spec.locale_policy = unpacker.enumeration(LocalePolicy::user_default);
   spec.locale_name = unpacker.str(256);
   spec.deterministic_controls = unpacker.b();
   return spec;
@@ -132,13 +151,13 @@ void pack_policy(Packer& packer, const PolicySpec& spec) {
 
 PolicySpec unpack_policy(Unpacker& unpacker) {
   PolicySpec spec;
-  spec.reproducibility = static_cast<ReproducibilityPolicy>(unpacker.u8());
+  spec.reproducibility = unpacker.enumeration(ReproducibilityPolicy::not_required);
   spec.max_retries_per_phase = unpacker.u32();
   spec.max_retries_per_session = unpacker.u32();
   const std::uint64_t class_count = unpacker.u64();
   if (class_count > 64) { unpacker.fail(); return spec; }
   for (std::uint64_t i = 0; i < class_count && unpacker.good(); ++i) {
-    spec.retryable_classes.push_back(static_cast<FailureClass>(unpacker.u8()));
+    spec.retryable_classes.push_back(unpacker.enumeration(FailureClass::unknown_outcome));
   }
   const std::uint64_t option_count = unpacker.u64();
   if (option_count > PolicySpec::kMaxForbiddenOptions) { unpacker.fail(); return spec; }
@@ -170,8 +189,8 @@ void pack_target(Packer& packer, const TargetSpec& target) {
 
 TargetSpec unpack_target(Unpacker& unpacker) {
   TargetSpec target;
-  target.architecture = static_cast<Architecture>(unpacker.u8());
-  target.os = static_cast<OperatingSystem>(unpacker.u8());
+  target.architecture = unpacker.enumeration(Architecture::arm64);
+  target.os = unpacker.enumeration(OperatingSystem::bare_metal);
   target.triple = unpacker.str(256);
   target.cpu = unpacker.str(256);
   target.device_arch = unpacker.str(256);
@@ -305,7 +324,7 @@ Result<CompileRequest> decode_compile_request(std::string_view payload) {
   request.compilation_generation = CompilationGeneration::from_value(unpacker.u64());
   request.attempt = AttemptId::from_value(unpacker.u64());
   request.attempt_generation = AttemptGeneration::from_value(unpacker.u64());
-  request.toolchain_family = static_cast<ToolchainFamily>(unpacker.u8());
+  request.toolchain_family = unpacker.enumeration(ToolchainFamily::synthetic);
   request.toolchain = ToolchainId::from_value(unpacker.u64());
   request.target = unpack_target(unpacker);
   const std::uint64_t source_count = unpacker.u64();
@@ -498,12 +517,12 @@ Result<InvocationSpec> decode_invocation_order(std::string_view payload, Process
   for (std::uint64_t i = 0; i < variable_count && unpacker.good(); ++i) {
     EnvironmentVariable variable;
     variable.name = unpacker.str(4096);
-    variable.value = unpacker.str(1u << 16);
+    variable.value = unpacker.str(1u << 20);
     process.environment.push_back(std::move(variable));
   }
   process.working_directory = unpacker.path();
   invocation.working_directory = unpacker.path();
-  invocation.style = static_cast<ArgumentStyle>(unpacker.u8());
+  invocation.style = unpacker.enumeration(ArgumentStyle::posix);
   invocation.adapter_name = unpacker.str(256);
   invocation.produced_executable = unpacker.b();
   const std::uint64_t output_count = unpacker.u64();
@@ -514,7 +533,7 @@ Result<InvocationSpec> decode_invocation_order(std::string_view payload, Process
     OutputBinding binding;
     binding.logical_name = unpacker.str(256);
     binding.path = unpacker.path();
-    binding.expected_format = static_cast<ObjectFormat>(unpacker.u8());
+    binding.expected_format = unpacker.enumeration(ObjectFormat::metadata);
     binding.required = unpacker.b();
     binding.allow_empty = unpacker.b();
     invocation.expected_outputs.push_back(std::move(binding));
@@ -536,7 +555,23 @@ Result<InvocationSpec> decode_invocation_order(std::string_view payload, Process
   return invocation;
 }
 
-std::string encode_execution_report(const ExecutionReport& report) {
+std::string encode_execution_report(const ExecutionReport& source) {
+  // The report travels as one field, and a field has a ceiling. A compiler may
+  // write more than that, so each stream keeps its beginning and says what was
+  // dropped, exactly like the capture itself does.
+  constexpr std::size_t kStreamBytes = kMaxFieldBytes / 3;
+  ExecutionReport report = source;
+  const auto shorten = [&report](std::string& stream, std::uint64_t& kept, std::uint64_t& dropped) {
+    if (stream.size() <= kStreamBytes) return;
+    dropped += stream.size() - kStreamBytes;
+    stream.resize(kStreamBytes);
+    kept = stream.size();
+    report.process.capture.truncated = true;
+  };
+  shorten(report.process.capture.standard_output, report.process.capture.standard_output_bytes,
+          report.process.capture.dropped_standard_output_bytes);
+  shorten(report.process.capture.standard_error, report.process.capture.standard_error_bytes,
+          report.process.capture.dropped_standard_error_bytes);
   Packer packer;
   packer.b(report.executed);
   packer.u64(report.process.id.value());
@@ -595,7 +630,7 @@ Result<ExecutionReport> decode_execution_report(std::string_view payload) {
   report.process.invocation.id = InvocationId::from_value(unpacker.u64());
   report.process.invocation.generation = InvocationGeneration::from_value(unpacker.u64());
   report.process.os_process_id = unpacker.u32();
-  report.process.termination = static_cast<ProcessTermination>(unpacker.u8());
+  report.process.termination = unpacker.enumeration(ProcessTermination::unknown);
   report.process.exit_code = unpacker.u32();
   report.process.capture.standard_output = unpacker.str(1u << 22);
   report.process.capture.standard_error = unpacker.str(1u << 22);
@@ -606,7 +641,7 @@ Result<ExecutionReport> decode_execution_report(std::string_view payload) {
   report.process.capture.truncated = unpacker.b();
   report.process.started_at_nanos = unpacker.u64();
   report.process.finished_at_nanos = unpacker.u64();
-  report.status = static_cast<StatusCode>(unpacker.u16());
+  report.status = unpacker.status();
   report.detail = unpacker.str(1u << 16);
   report.workspace_root = unpacker.path();
   report.workspace_marker = unpacker.digest();
@@ -618,7 +653,7 @@ Result<ExecutionReport> decode_execution_report(std::string_view payload) {
     OutputDescriptor output;
     output.logical_name = unpacker.str(256);
     output.path = unpacker.path();
-    output.format = static_cast<ObjectFormat>(unpacker.u8());
+    output.format = unpacker.enumeration(ObjectFormat::metadata);
     output.content = unpacker.digest();
     output.size_bytes = unpacker.u64();
     output.exists = unpacker.b();
@@ -631,7 +666,7 @@ Result<ExecutionReport> decode_execution_report(std::string_view payload) {
   }
   for (std::uint64_t i = 0; i < diagnostic_count && unpacker.good(); ++i) {
     Diagnostic diagnostic;
-    diagnostic.severity = static_cast<DiagnosticSeverity>(unpacker.u8());
+    diagnostic.severity = unpacker.enumeration(DiagnosticSeverity::unknown);
     diagnostic.code = unpacker.str(256);
     diagnostic.message = unpacker.str(DiagnosticSet::kMaxMessageBytes);
     diagnostic.file = unpacker.str(4096);
@@ -716,9 +751,9 @@ Result<PhaseRunReport> decode_phase_report(std::string_view payload) {
   PhaseRunReport report;
   report.phase.id = CompilerPhaseId::from_value(unpacker.u64());
   report.phase.generation = CompilerPhaseGeneration::from_value(unpacker.u64());
-  report.state = static_cast<PhaseState>(unpacker.u8());
-  report.status = static_cast<StatusCode>(unpacker.u16());
-  report.failure = static_cast<FailureClass>(unpacker.u8());
+  report.state = unpacker.enumeration(PhaseState::retired);
+  report.status = unpacker.status();
+  report.failure = unpacker.enumeration(FailureClass::unknown_outcome);
   report.diagnostics.id = DiagnosticSetId::from_value(unpacker.u64());
   report.diagnostics.generation = DiagnosticGeneration::from_value(unpacker.u64());
   report.invocation.id = InvocationId::from_value(unpacker.u64());
@@ -726,7 +761,7 @@ Result<PhaseRunReport> decode_phase_report(std::string_view payload) {
   report.process = ProcessId::from_value(unpacker.u64());
   report.compiler_nanos = unpacker.u64();
   report.governance_nanos = unpacker.u64();
-  report.authority = static_cast<AuthorityVerdict>(unpacker.u8());
+  report.authority = unpacker.enumeration(AuthorityVerdict::unknown);
   report.detail = unpacker.str(1u << 16);
   const std::uint64_t output_count = unpacker.u64();
   if (output_count > 256) {
@@ -779,7 +814,7 @@ Result<AuditReport> decode_audit_report(std::string_view payload) {
   }
   for (std::uint64_t i = 0; i < violation_count && unpacker.good(); ++i) {
     AuditViolation violation;
-    violation.code = static_cast<ViolationCode>(unpacker.u8());
+    violation.code = unpacker.enumeration(ViolationCode::recovery_state_inconsistent);
     violation.subject = unpacker.str(4096);
     violation.detail = unpacker.str(1u << 16);
     report.violations.push_back(std::move(violation));

@@ -108,8 +108,10 @@ class CRF_API EnvironmentRegistry {
   CRF_NODISCARD Result<Ref<EnvironmentId>> intern(EnvironmentSpec spec);
 
   /// Intern under a fixed identity so that durable state reloaded after restart
-  /// keeps referring to the same environment.
-  CRF_NODISCARD Result<Ref<EnvironmentId>> intern_as(EnvironmentId id, EnvironmentSpec spec);
+  /// keeps referring to the same environment at the same generation.
+  CRF_NODISCARD Result<Ref<EnvironmentId>> intern_as(
+      EnvironmentId id, EnvironmentSpec spec,
+      EnvironmentGeneration generation = EnvironmentGeneration::initial());
 
   /// Advance the generation of an existing environment because an
   /// authority-relevant field changed. In-flight phases bound to the previous

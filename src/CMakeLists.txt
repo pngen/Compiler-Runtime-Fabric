@@ -58,8 +58,15 @@ crf_enable_asan(crf_core)
 if(WIN32)
   target_link_libraries(crf_core PUBLIC ws2_32)
 endif()
+find_package(Threads REQUIRED)
+target_link_libraries(crf_core PUBLIC Threads::Threads)
 
 add_subdirectory(adapters)
+if(TARGET crf_adapters)
+  # The runtime registers the bundled adapters itself. Linkers that search the
+  # archives in order need to be told that the core refers back to them.
+  target_link_libraries(crf_core PUBLIC crf_adapters)
+endif()
 
 # Protocol and control-plane helpers built on top of the core.
 set(CRF_IPC_SOURCES

@@ -37,10 +37,6 @@ void ensure_winsock() {
   (void)scope;
 }
 
-CRF_NODISCARD bool would_block() noexcept {
-  const int error = ::WSAGetLastError();
-  return error == WSAETIMEDOUT || error == WSAEWOULDBLOCK;
-}
 #endif
 
 CRF_NODISCARD Result<Message> malformed(std::string_view detail) {
@@ -298,7 +294,10 @@ VoidResult FieldReader::finish() const {
 // Framed connection.
 // ---------------------------------------------------------------------------
 struct FramedConnection::Impl {
+  /// Released by the destructor only. Closing it while another thread is blocked
+  /// on it would let that thread read from whatever socket gets the same number.
   SocketHandle socket = kInvalidSocket;
+  std::atomic<bool> closed{false};
   std::string peer;
   ConnectionOptions options;
   std::mutex send_mutex;
@@ -306,7 +305,7 @@ struct FramedConnection::Impl {
   /// be used from several threads; interleaving two receive loops on one socket
   /// would corrupt the framing.
   std::mutex transact_mutex;
-  std::uint64_t rejected = 0;
+  std::atomic<std::uint64_t> rejected{0};
   std::deque<std::uint64_t> recent_requests;
   std::unordered_set<std::uint64_t> recent_set;
   std::uint64_t next_request_id = 1;
@@ -316,6 +315,31 @@ struct FramedConnection::Impl {
       ::closesocket(socket);
       socket = kInvalidSocket;
     }
+  }
+
+  enum class Arrival { data, idle, failed };
+
+  /// Wait until bytes can be read. The wait is sliced, because ending the
+  /// connection from another thread does not wake a waiting one. `idle` means that
+  /// the i/o timeout passed without any.
+  CRF_NODISCARD Arrival wait_for_data() const {
+    constexpr std::uint32_t kSliceMillis = 50;
+    std::uint32_t waited = 0;
+    while (!closed.load()) {
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(socket, &readable);
+      timeval slice{};
+      slice.tv_usec = static_cast<long>(kSliceMillis * 1000);
+      const int ready = ::select(0, &readable, nullptr, nullptr, &slice);
+      if (ready < 0) return Arrival::failed;
+      if (ready > 0) return Arrival::data;
+      waited += kSliceMillis;
+      if (options.io_timeout_millis != 0 && waited >= options.io_timeout_millis) {
+        return Arrival::idle;
+      }
+    }
+    return Arrival::failed;
   }
 
   CRF_NODISCARD bool send_all(std::string_view bytes) {
@@ -334,6 +358,7 @@ struct FramedConnection::Impl {
     std::size_t received = 0;
     while (received < count) {
       const int chunk = static_cast<int>(std::min<std::size_t>(count - received, 1u << 20));
+      if (wait_for_data() != Arrival::data) return false;
       const int got = ::recv(socket, target + received, chunk, 0);
       if (got <= 0) return false;
       received += static_cast<std::size_t>(got);
@@ -346,20 +371,18 @@ FramedConnection::FramedConnection() : impl_(std::make_unique<Impl>()) {}
 FramedConnection::~FramedConnection() = default;
 
 void FramedConnection::close() noexcept {
-  if (impl_ && impl_->socket != kInvalidSocket) {
+  // The peer sees the end of the stream and a blocked reader returns.
+  if (impl_ && impl_->socket != kInvalidSocket && !impl_->closed.exchange(true)) {
     ::shutdown(impl_->socket, SD_BOTH);
-    ::closesocket(impl_->socket);
-    impl_->socket = kInvalidSocket;
   }
 }
 
 bool FramedConnection::open() const noexcept {
-  return impl_ && impl_->socket != kInvalidSocket;
+  return impl_ && impl_->socket != kInvalidSocket && !impl_->closed.load();
 }
-
 const std::string& FramedConnection::peer() const noexcept { return impl_->peer; }
 
-std::uint64_t FramedConnection::rejected_frames() const noexcept { return impl_->rejected; }
+std::uint64_t FramedConnection::rejected_frames() const noexcept { return impl_->rejected.load(); }
 
 bool FramedConnection::is_replay(std::uint64_t request_id) const noexcept {
   return impl_->recent_set.count(request_id) != 0;
@@ -467,6 +490,9 @@ VoidResult FramedConnection::send(const Message& message) {
   frame.append(message.payload);
   const std::lock_guard<std::mutex> guard(impl_->send_mutex);
   if (!impl_->send_all(frame)) {
+    // A part of the frame may be on the wire. Another frame behind it would be
+    // read as the rest of this one.
+    close();
     return Status(StatusCode::protocol_io, "frame send failed");
   }
   return VoidResult{};
@@ -474,6 +500,16 @@ VoidResult FramedConnection::send(const Message& message) {
 
 Result<Message> FramedConnection::receive() {
   if (!open()) return Status(StatusCode::protocol_peer_closed, "connection is closed");
+  // A peer that has nothing to say is not a broken one: only a frame that has
+  // begun must be completed within the timeout.
+  switch (impl_->wait_for_data()) {
+    case Impl::Arrival::data:
+      break;
+    case Impl::Arrival::idle:
+      return Status(StatusCode::not_found, "no frame arrived within the i/o timeout");
+    case Impl::Arrival::failed:
+      return Status(StatusCode::protocol_peer_closed, "connection is closed");
+  }
   char header[kFrameHeaderBytes];
   if (!impl_->recv_all(header, kFrameHeaderBytes)) {
     ++impl_->rejected;
@@ -534,7 +570,17 @@ Result<Message> FramedConnection::transact(const Message& request) {
   if (!sent) return sent.status();
   for (;;) {
     Result<Message> response = receive();
-    if (!response) return response.status();
+    // A compile may take longer than the i/o timeout. Only the handshake has to
+    // be answered at once; it shows whether a coordinator is there at all.
+    if (!response && response.code() == StatusCode::not_found && open() &&
+        request.type != MessageType::hello) {
+      continue;
+    }
+    if (!response) {
+      // An answer that arrives late must not be taken for the next one.
+      close();
+      return response.status();
+    }
     if (response.value().request_id == request.request_id) return response.value();
   }
 }
@@ -629,6 +675,14 @@ Result<std::unique_ptr<FramedConnection>> ControlServer::accept(std::uint32_t ti
   const SocketHandle client =
       ::accept(impl_->socket, reinterpret_cast<sockaddr*>(&peer), &peer_length);
   if (client == kInvalidSocket) {
+    const int error = ::WSAGetLastError();
+    // The peer gave up before it was accepted, or the system is short of
+    // resources for a moment. Neither concerns the listener.
+    if (error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAEWOULDBLOCK ||
+        error == WSAEINTR || error == WSAEMFILE || error == WSAENOBUFS) {
+      if (error == WSAEMFILE || error == WSAENOBUFS) ::Sleep(20);
+      return Status(StatusCode::not_found, "the connection was gone before it was accepted");
+    }
     return Status(StatusCode::protocol_io, "accept failed");
   }
   char text[64] = {};

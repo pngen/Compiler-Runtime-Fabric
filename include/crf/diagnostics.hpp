@@ -88,6 +88,7 @@ class CRF_API DiagnosticStore {
   CRF_NODISCARD Result<Ref<DiagnosticSetId>> add(DiagnosticSet set);
   CRF_NODISCARD Result<Ref<DiagnosticSetId>> add_as(DiagnosticSetId id, DiagnosticSet set);
   CRF_NODISCARD const DiagnosticSet* find(DiagnosticSetId id) const noexcept;
+  void erase(DiagnosticSetId id) { entries_.erase(id.value()); }
   CRF_NODISCARD std::vector<DiagnosticSet> list() const;
   CRF_NODISCARD std::size_t size() const noexcept { return entries_.size(); }
 
@@ -113,7 +114,7 @@ CRF_NODISCARD CRF_API std::vector<Diagnostic> normalize_generic_output(std::stri
                                                                       std::string_view origin);
 
 /// Severity tally over a diagnostic list.
-CRF_NODISCARD CRF_API void count_severities(const std::vector<Diagnostic>& entries,
-                                            std::uint32_t& errors, std::uint32_t& warnings) noexcept;
+CRF_API void count_severities(const std::vector<Diagnostic>& entries, std::uint32_t& errors,
+                              std::uint32_t& warnings) noexcept;
 
 }  // namespace crf

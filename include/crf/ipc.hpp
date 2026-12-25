@@ -162,9 +162,12 @@ class CRF_API FramedConnection {
 
   /// Send one frame. Never blocks indefinitely.
   CRF_NODISCARD VoidResult send(const Message& message);
-  /// Receive one frame, validating magic, version, length, and checksums.
+  /// Receive one frame, validating magic, version, length, and checksums. When no
+  /// frame begins within the i/o timeout, returns a not_found refusal and the
+  /// connection stays usable.
   CRF_NODISCARD Result<Message> receive();
-  /// Send a request and receive the response with the same request id.
+  /// Send a request and receive the response with the same request id. A failed
+  /// exchange closes the connection.
   CRF_NODISCARD Result<Message> transact(const Message& request);
   /// Send a message and read messages until one carries the given request id.
   CRF_NODISCARD Result<Message> transact(std::uint64_t request_id, const Message& request);

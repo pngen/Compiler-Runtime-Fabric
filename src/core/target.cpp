@@ -152,19 +152,26 @@ Result<Ref<TargetId>> TargetRegistry::intern(const TargetSpec& spec) {
   return Ref<TargetId>{id, TargetGeneration::initial()};
 }
 
-Result<Ref<TargetId>> TargetRegistry::intern_as(TargetId id, const TargetSpec& spec) {
+Result<Ref<TargetId>> TargetRegistry::intern_as(TargetId id, const TargetSpec& spec,
+    TargetGeneration generation) {
   if (!id.present()) {
     return Status(StatusCode::invalid_identity, "target identity is absent");
   }
   if (const VoidResult valid = spec.validate(); !valid) return valid.status();
   allocator_.observe(id);
+  if (!generation.present()) generation = TargetGeneration::initial();
+  // A generation never moves backwards: the newest one that was observed stays.
+  if (const auto known = entries_.find(id.value());
+      known != entries_.end() && known->second.identity.generation > generation) {
+    return Ref<TargetId>{id, known->second.identity.generation};
+  }
   Entry entry;
   entry.identity.id = id;
-  entry.identity.generation = TargetGeneration::initial();
+  entry.identity.generation = generation;
   entry.identity.digest = spec.canonical_digest();
   entry.identity.spec = spec;
   entries_[id.value()] = std::move(entry);
-  return Ref<TargetId>{id, TargetGeneration::initial()};
+  return Ref<TargetId>{id, generation};
 }
 
 Result<Ref<TargetId>> TargetRegistry::revise(TargetId id, const TargetSpec& spec) {

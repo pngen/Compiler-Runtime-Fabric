@@ -4,10 +4,12 @@
 // all durable state. Compiler workers connect to it and execute the orders it
 // authorises; they hold no authority of their own.
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include "crf/version.hpp"
@@ -29,6 +31,14 @@ void print_usage() {
       "  --no-persistence      run without a durable journal\n"
       "  --quiet               print only the endpoint line\n"
       "  --help                show this message\n");
+}
+
+/// Read a whole decimal number. Anything else, a sign, a suffix or a value above
+/// the limit, is no number.
+CRF_NODISCARD bool parse_number(const std::string& text, std::uint64_t limit, std::uint64_t& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result parsed = std::from_chars(text.data(), end, out);
+  return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end && out <= limit;
 }
 
 CRF_NODISCARD bool next_value(int argc, char** argv, int& index, std::string& out) {
@@ -58,7 +68,12 @@ int main(int argc, char** argv) {
       continue;
     }
     if (argument == "--port" && next_value(argc, argv, index, value)) {
-      options.server.port = static_cast<std::uint16_t>(std::stoi(value));
+      std::uint64_t port = 0;
+      if (!parse_number(value, 65535, port)) {
+        std::fprintf(stderr, "crf_coordinator: --port expects a number from 0 to 65535\n");
+        return 2;
+      }
+      options.server.port = static_cast<std::uint16_t>(port);
       continue;
     }
     if (argument == "--state" && next_value(argc, argv, index, value)) {
@@ -112,7 +127,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   const crf::VoidResult stopped = service.runtime().shutdown();
-  (void)stopped;
+  if (!stopped) {
+    std::fprintf(stderr, "crf_coordinator: the state was not saved: %s\n",
+                 stopped.status().to_string().c_str());
+    return 1;
+  }
   std::printf("CRF_STOPPED\n");
   std::fflush(stdout);
   return 0;

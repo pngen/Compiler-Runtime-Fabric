@@ -104,7 +104,7 @@ Result<CompilerPhaseId> recovery_restart_phase(const PhasePlan& plan,
     bound.policy = found->policy;
     bound.source = found->source;
     bound.ir_generation = found->ir_generation;
-    bound.lease = found->lease;
+    // The lease of a committed phase was revoked by its commit and is not bound.
     AuthorityObservation observed = authority;
     observed.phase_generation = found->generation;
     observed.attempt_generation = found->attempt_generation;
@@ -112,6 +112,7 @@ Result<CompilerPhaseId> recovery_restart_phase(const PhasePlan& plan,
     // not part of a committed phase's boundary test. The domains that must still
     // hold are the toolchain, target, environment, policy, source, and IR.
     observed.session_generation = found->session_generation;
+    observed.session_active = true;
     if (!authority_verdict_is_current(compare_authority(bound, observed))) return id;
   }
   return Status(StatusCode::not_found, "every mandatory phase is already committed");
@@ -139,7 +140,13 @@ RecoveryPlan RecoveryPlanner::plan(const RecoveryInputs& inputs) const {
         suspect.push_back(output);
         continue;
       }
-      if (artifact->authority != AuthorityState::authoritative) {
+      // An output that was committed without a digest never had authority.
+      if (artifact->state == ArtifactState::unknown &&
+          artifact->authority == AuthorityState::none) {
+        continue;
+      }
+      // Nothing vouches for a file on disk across a restart of the runtime.
+      if (inputs.after_runtime_restart || artifact->authority != AuthorityState::authoritative) {
         suspect.push_back(output);
       }
     }

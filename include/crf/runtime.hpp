@@ -203,6 +203,8 @@ class CRF_API Runtime {
   CRF_NODISCARD std::vector<CompilerSession> list_sessions() const;
   CRF_NODISCARD Result<CompilerSession> require_session(CompilerSessionId session) const;
   CRF_NODISCARD const FinalCandidate* find_candidate(CompilerSessionId session) const;
+  /// Copy of a diagnostic set, safe to take while phases are running.
+  CRF_NODISCARD std::optional<DiagnosticSet> find_diagnostics(DiagnosticSetId id) const;
 
   // ---- recovery -----------------------------------------------------------
   CRF_NODISCARD Result<RecoveryPlan> plan_recovery(CompilerSessionId session) const;

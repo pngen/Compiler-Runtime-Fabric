@@ -2,8 +2,8 @@
 #include "crf/canonical.hpp"
 
 #include <algorithm>
-#include <deque>
 #include <unordered_set>
+#include <utility>
 
 namespace crf {
 
@@ -61,6 +61,12 @@ ProvenanceRecord& ProvenanceLog::append_as(ProvenanceRecord record) {
   return records_.back();
 }
 
+void ProvenanceLog::withdraw(ProvenanceId id) {
+  records_.erase(std::remove_if(records_.begin(), records_.end(),
+                                [id](const ProvenanceRecord& record) { return record.id == id; }),
+                 records_.end());
+}
+
 const ProvenanceRecord* ProvenanceLog::find(ProvenanceId id) const noexcept {
   for (const ProvenanceRecord& record : records_) {
     if (record.id == id) return &record;
@@ -71,16 +77,27 @@ const ProvenanceRecord* ProvenanceLog::find(ProvenanceId id) const noexcept {
 Result<std::vector<Ref<IntermediateArtifactId>>> ProvenanceLog::trace_lineage(
     const ArtifactRegistry& artifacts, IntermediateArtifactId root) const {
   std::vector<Ref<IntermediateArtifactId>> out;
+  // Depth first. An artifact is `open` while its own inputs are being walked:
+  // only an input that is still open closes a cycle. One that two consumers
+  // share is reached twice and listed once.
   std::unordered_set<std::uint64_t> visited;
-  std::deque<IntermediateArtifactId> pending;
-  pending.push_back(root);
+  std::unordered_set<std::uint64_t> open;
+  std::vector<std::pair<IntermediateArtifactId, bool>> pending;
+  pending.emplace_back(root, false);
   while (!pending.empty()) {
-    const IntermediateArtifactId current = pending.front();
-    pending.pop_front();
-    if (!visited.insert(current.value()).second) {
+    const auto [current, leaving] = pending.back();
+    pending.pop_back();
+    if (leaving) {
+      open.erase(current.value());
+      continue;
+    }
+    if (open.count(current.value()) != 0) {
       return Status(StatusCode::invalid_argument,
                     "artifact lineage contains a cycle at " + current.to_string());
     }
+    if (!visited.insert(current.value()).second) continue;
+    open.insert(current.value());
+    pending.emplace_back(current, true);
     const IntermediateArtifact* artifact = artifacts.find(current);
     if (artifact == nullptr) {
       return Status(StatusCode::not_found,
@@ -88,7 +105,7 @@ Result<std::vector<Ref<IntermediateArtifactId>>> ProvenanceLog::trace_lineage(
     }
     out.push_back(Ref<IntermediateArtifactId>{artifact->id, artifact->generation});
     for (const Ref<IntermediateArtifactId>& input : artifact->lineage_inputs) {
-      pending.push_back(input.id);
+      pending.emplace_back(input.id, false);
     }
   }
   std::sort(out.begin(), out.end(), [](const Ref<IntermediateArtifactId>& a,

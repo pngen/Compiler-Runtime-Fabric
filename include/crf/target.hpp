@@ -87,7 +87,9 @@ struct CRF_API TargetIdentity {
 class CRF_API TargetRegistry {
  public:
   CRF_NODISCARD Result<Ref<TargetId>> intern(const TargetSpec& spec);
-  CRF_NODISCARD Result<Ref<TargetId>> intern_as(TargetId id, const TargetSpec& spec);
+  CRF_NODISCARD Result<Ref<TargetId>> intern_as(
+      TargetId id, const TargetSpec& spec,
+      TargetGeneration generation = TargetGeneration::initial());
   CRF_NODISCARD Result<Ref<TargetId>> revise(TargetId id, const TargetSpec& spec);
 
   CRF_NODISCARD const TargetIdentity* find(TargetId id) const noexcept;

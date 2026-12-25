@@ -96,6 +96,9 @@ struct ProcessHandle::Impl {
   ProcessOutcome outcome;
   std::atomic<bool> terminate_requested{false};
   std::string terminate_reason;
+  /// 0 when the launch has no timeout.
+  std::uint64_t deadline_nanos = 0;
+  bool timed_out = false;
   std::size_t max_capture_bytes = kDefaultCaptureBytes;
 
   Impl() = default;
@@ -123,6 +126,25 @@ struct ProcessHandle::Impl {
     }
   }
 
+  void kill() {
+    // Terminating the job also reaps any compiler-spawned grandchild.
+    if (job != nullptr) ::TerminateJobObject(job, 1);
+    if (process != nullptr) ::TerminateProcess(process, 1);
+  }
+
+  /// Enforce the timeout of the launch. A termination that was requested before
+  /// the deadline keeps its own reason.
+  void expire() {
+    if (deadline_nanos == 0 || monotonic_nanos() < deadline_nanos) return;
+    {
+      const std::lock_guard<std::mutex> guard(mutex);
+      if (finished || terminate_requested.exchange(true)) return;
+      timed_out = true;
+      terminate_reason = "the process exceeded its timeout and was terminated";
+    }
+    kill();
+  }
+
   void join_threads() {
     if (stdout_reader.joinable()) stdout_reader.join();
     if (stderr_reader.joinable()) stderr_reader.join();
@@ -131,12 +153,10 @@ struct ProcessHandle::Impl {
 
   void read_stream(HANDLE pipe, bool is_stdout) {
     char buffer[8192];
-    std::uint64_t total = 0;
     for (;;) {
       DWORD read = 0;
       const BOOL ok = ::ReadFile(pipe, buffer, static_cast<DWORD>(sizeof(buffer)), &read, nullptr);
       if (ok == 0 || read == 0) break;
-      total += read;
       std::lock_guard<std::mutex> guard(mutex);
       std::string& target = is_stdout ? outcome.capture.standard_output : outcome.capture.standard_error;
       const std::size_t room = target.size() < max_capture_bytes ? max_capture_bytes - target.size() : 0;
@@ -190,6 +210,9 @@ std::uint32_t ProcessHandle::os_process_id() const noexcept {
 
 bool ProcessHandle::running() const noexcept {
   if (!impl_) return false;
+  if (impl_->process != nullptr && ::WaitForSingleObject(impl_->process, 0) != WAIT_OBJECT_0) {
+    impl_->expire();
+  }
   std::lock_guard<std::mutex> guard(impl_->mutex);
   if (impl_->finished) return false;
   if (impl_->process == nullptr) return false;
@@ -209,13 +232,7 @@ VoidResult ProcessHandle::terminate(std::string reason) {
     if (impl_->terminate_requested.exchange(true)) return VoidResult{};
     impl_->terminate_reason = std::move(reason);
   }
-  if (impl_->job != nullptr) {
-    // Terminating the job also reaps any compiler-spawned grandchild.
-    ::TerminateJobObject(impl_->job, 1);
-  }
-  if (impl_->process != nullptr) {
-    ::TerminateProcess(impl_->process, 1);
-  }
+  impl_->kill();
   return VoidResult{};
 }
 
@@ -234,6 +251,13 @@ Result<ProcessOutcome> ProcessHandle::wait() {
     if (impl.finished) return impl.outcome;
   }
   if (impl.process != nullptr) {
+    while (impl.deadline_nanos != 0 && !impl.terminate_requested.load()) {
+      const std::uint64_t now = monotonic_nanos();
+      const std::uint64_t left =
+          now < impl.deadline_nanos ? (impl.deadline_nanos - now) / 1000000ull + 1 : 0;
+      if (::WaitForSingleObject(impl.process, static_cast<DWORD>(left)) == WAIT_OBJECT_0) break;
+      impl.expire();
+    }
     ::WaitForSingleObject(impl.process, INFINITE);
   }
 
@@ -264,7 +288,8 @@ Result<ProcessOutcome> ProcessHandle::wait() {
     impl.outcome.status = Status(StatusCode::unknown_outcome,
                                  "process outcome could not be determined");
   } else if (impl.terminate_requested.load()) {
-    impl.outcome.termination = ProcessTermination::killed;
+    impl.outcome.termination =
+        impl.timed_out ? ProcessTermination::timed_out : ProcessTermination::killed;
     impl.outcome.exit_code = exit_code;
     impl.outcome.status = Status(StatusCode::process_cancelled,
                                  impl.terminate_reason.empty() ? std::string("process was terminated")
@@ -363,6 +388,12 @@ Result<std::shared_ptr<ProcessHandle>> ProcessSupervisor::spawn(const ProcessSpe
   handle->id = handle->outcome.id;
   handle->generation = handle->outcome.generation;
 
+  // A child inherits every inheritable handle that exists when it is created.
+  // Two launches at the same time would hand each other their pipe ends, and a
+  // stream would then end only when the other compiler exits as well.
+  static std::mutex launch_mutex;
+  std::unique_lock<std::mutex> launch(launch_mutex);
+
   SECURITY_ATTRIBUTES attributes{};
   attributes.nLength = sizeof(attributes);
   attributes.bInheritHandle = TRUE;
@@ -437,11 +468,16 @@ Result<std::shared_ptr<ProcessHandle>> ProcessSupervisor::spawn(const ProcessSpe
   stderr_write = nullptr;
   ::CloseHandle(stdin_read);
   stdin_read = nullptr;
+  launch.unlock();
 
   handle->process = process_info.hProcess;
   handle->os_process_id = process_info.dwProcessId;
   handle->outcome.os_process_id = process_info.dwProcessId;
   handle->outcome.started_at_nanos = monotonic_nanos();
+  if (effective.timeout_millis != 0) {
+    handle->deadline_nanos = handle->outcome.started_at_nanos +
+                             static_cast<std::uint64_t>(effective.timeout_millis) * 1000000ull;
+  }
 
   if (impl_->options.own_job_object) {
     HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
@@ -461,7 +497,37 @@ Result<std::shared_ptr<ProcessHandle>> ProcessSupervisor::spawn(const ProcessSpe
     }
   }
 
+  // The readers run before anybody else can see the handle, so that a collector
+  // always finds the threads it has to join. The child is still suspended.
+  ProcessHandle::Impl* raw = handle.get();
+  handle->stdout_reader = std::thread([raw, pipe = stdout_read]() { raw->read_stream(pipe, true); });
+  handle->stderr_reader = std::thread([raw, pipe = stderr_read]() { raw->read_stream(pipe, false); });
+  const std::string input = effective.standard_input;
+  handle->stdin_writer = std::thread([raw, pipe = stdin_write, input]() { raw->write_stdin(pipe, input); });
+  stdout_read = nullptr;
+  stderr_read = nullptr;
+  stdin_write = nullptr;
+
+  // A supervisor that was closed since the first check no longer owns the child,
+  // so it must not start.
+  bool closed = false;
+  {
+    std::lock_guard<std::mutex> guard(impl_->mutex);
+    closed = impl_->closed;
+    if (!closed) impl_->live.emplace(handle->id.value(), handle);
+  }
+  if (closed) {
+    handle->kill();
+    ::CloseHandle(process_info.hThread);
+    cleanup_pipes();
+    return Status(StatusCode::shutting_down, "process supervisor is closed");
+  }
+
   if (::ResumeThread(process_info.hThread) == static_cast<DWORD>(-1)) {
+    {
+      std::lock_guard<std::mutex> guard(impl_->mutex);
+      impl_->live.erase(handle->id.value());
+    }
     ::TerminateProcess(process_info.hProcess, 1);
     ::CloseHandle(process_info.hThread);
     cleanup_pipes();
@@ -470,17 +536,6 @@ Result<std::shared_ptr<ProcessHandle>> ProcessSupervisor::spawn(const ProcessSpe
   ::CloseHandle(process_info.hThread);
 
   impl_->total_spawned.fetch_add(1);
-
-  {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    impl_->live.emplace(handle->id.value(), handle);
-  }
-
-  ProcessHandle::Impl* raw = handle.get();
-  handle->stdout_reader = std::thread([raw, pipe = stdout_read]() { raw->read_stream(pipe, true); });
-  handle->stderr_reader = std::thread([raw, pipe = stderr_read]() { raw->read_stream(pipe, false); });
-  const std::string input = effective.standard_input;
-  handle->stdin_writer = std::thread([raw, pipe = stdin_write, input]() { raw->write_stdin(pipe, input); });
 
   // make_shared cannot reach the private constructor; the supervisor is a
   // friend of ProcessHandle, so construct through an explicit shared_ptr.
@@ -547,6 +602,17 @@ std::vector<ProcessId> ProcessSupervisor::live_process_ids() const {
     out.push_back(ProcessId::from_value(key));
   }
   std::sort(out.begin(), out.end());
+  return out;
+}
+
+std::vector<Ref<InvocationId>> ProcessSupervisor::live_invocations() const {
+  std::vector<Ref<InvocationId>> out;
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  out.reserve(impl_->live.size());
+  for (const auto& [key, handle] : impl_->live) {
+    (void)key;
+    out.push_back(handle->invocation);
+  }
   return out;
 }
 

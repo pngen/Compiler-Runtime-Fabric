@@ -196,6 +196,18 @@ std::size_t ArtifactRegistry::revoke_phase_outputs(CompilerPhaseId phase,
   return revoked;
 }
 
+void ArtifactRegistry::erase(IntermediateArtifactId id) {
+  const auto found = entries_.find(id.value());
+  if (found == entries_.end()) return;
+  const auto producer = by_phase_.find(found->second.producer_phase.id.value());
+  if (producer != by_phase_.end()) {
+    std::vector<IntermediateArtifactId>& ids = producer->second;
+    ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+    if (ids.empty()) by_phase_.erase(producer);
+  }
+  entries_.erase(found);
+}
+
 std::vector<IntermediateArtifact> ArtifactRegistry::list() const {
   std::vector<IntermediateArtifact> out;
   out.reserve(entries_.size());
@@ -240,7 +252,8 @@ Result<ArtifactState> ArtifactRegistry::revalidate(IntermediateArtifactId id) {
     artifact.validation_detail = "artifact content no longer matches its recorded digest";
     return ArtifactState::corrupt;
   }
-  artifact.validation_detail = "artifact content matches its recorded digest";
+  // The detail of the validation that accepted the artifact stays: it says what
+  // was proven about the contents, and the contents are the same.
   return artifact.state;
 }
 

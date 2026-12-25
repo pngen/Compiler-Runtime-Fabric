@@ -57,7 +57,15 @@ CRF_NODISCARD bool write_file_atomic(const std::filesystem::path& path, std::str
     if (!stream) return false;
   }
 #if defined(_WIN32)
-  if (::MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+  // A program that has the file open for a moment delays this, it does not fail it.
+  bool replaced = false;
+  for (int attempt = 0; attempt < 50 && !replaced; ++attempt) {
+    if (attempt != 0) ::Sleep(10);
+    replaced = ::MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    const DWORD error = replaced ? ERROR_SUCCESS : ::GetLastError();
+    if (!replaced && error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) break;
+  }
+  if (!replaced) {
     std::error_code ec;
     std::filesystem::remove(temporary, ec);
     return false;
@@ -151,11 +159,15 @@ Result<std::filesystem::path> Workspace::resolve(std::string_view relative) cons
   // Refuse to traverse an existing reparse point: a junction inside the
   // workspace would silently redirect writes outside it.
   std::filesystem::path walk = root;
+  std::size_t depth = 0;
   for (const std::filesystem::path& component : candidate) {
+    if (++depth > max_relative_depth) {
+      return Status(StatusCode::invalid_argument, "workspace-relative path is too deep");
+    }
     walk /= component;
-    std::error_code ec;
-    if (!std::filesystem::exists(walk, ec) || ec) break;
-    if (is_reparse_point(walk)) {
+    // Looked at before existence: a link whose target is missing does not
+    // "exist", and a file created through it would appear at the target.
+    if (reject_reparse_points && is_reparse_point(walk)) {
       return Status(StatusCode::reparse_point_rejected,
                     "workspace path crosses a reparse point: " + walk.string());
     }
@@ -249,6 +261,8 @@ Result<Workspace> WorkspaceManager::create(CompilerSessionId session,
     return Status(StatusCode::permission_denied, "workspace could not be created: " + ec.message());
   }
   Workspace workspace;
+  workspace.max_relative_depth = impl_->options.max_relative_depth;
+  workspace.reject_reparse_points = impl_->options.reject_reparse_points;
   workspace.root = root;
   workspace.session = session;
   workspace.session_generation = session_generation;
@@ -288,6 +302,8 @@ Result<Workspace> WorkspaceManager::open(const std::filesystem::path& root,
                                          CompilerPhaseGeneration phase_generation) const {
   const WorkspaceInspection inspection = inspect(root);
   Workspace workspace;
+  workspace.max_relative_depth = impl_->options.max_relative_depth;
+  workspace.reject_reparse_points = impl_->options.reject_reparse_points;
   workspace.root = normalize_path(root);
   workspace.session = inspection.session;
   workspace.session_generation = inspection.session_generation;

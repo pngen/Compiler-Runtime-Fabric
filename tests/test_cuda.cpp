@@ -308,6 +308,28 @@ CRF_TEST(cuda_toolkit_identity_is_exact_and_distinct) {
   CRF_EXPECT_OK(runtime.value()->shutdown());
 }
 
+CRF_TEST(cuda_reprobe_does_not_depend_on_the_target_of_a_session) {
+  CRF_PHASE("PROBE");
+  const std::shared_ptr<const CompilerAdapter> adapter = make_cuda_adapter();
+  const Result<ToolchainIdentity> recorded =
+      adapter != nullptr ? adapter->probe_toolchain(ToolchainProbeRequest{})
+                         : Status(StatusCode::toolchain_not_found, "no adapter");
+  if (!recorded && recorded.code() == StatusCode::toolchain_not_found) {
+    std::printf("  SKIPPED no CUDA toolkit is installed on this machine\n");
+    return;
+  }
+  CRF_REQUIRE_OK(recorded);
+
+  CRF_PHASE("REPROBE");
+  // A commit re-probes with the target of its session. The toolchain on disk is
+  // the same one, so its identity has to be the same.
+  ToolchainProbeRequest request;
+  request.target.device_arch = "sm_90";
+  const Result<ToolchainIdentity> observed = adapter->reprobe_toolchain(recorded.value(), request);
+  CRF_REQUIRE_OK(observed);
+  CRF_EXPECT_EQ(observed.value().canonical_digest(), recorded.value().canonical_digest());
+}
+
 CRF_TEST(cuda_compile_link_and_device_parity_execution) {
   CRF_PHASE("SETUP");
   RuntimeOptions options = crftest::test_runtime_options("cuda-parity");
